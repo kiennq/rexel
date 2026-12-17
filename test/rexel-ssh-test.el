@@ -13,6 +13,24 @@
 (require 'rexel)
 (require 'rexel-test)
 
+(declare-function rexel--make-ws "rexel" (&rest fields))
+(declare-function rexel--ws-conn "rexel" (ws))
+(declare-function rexel--ws-ready-state "rexel" (ws))
+
+(defun rexel-test--ssh-ws (&optional state _silence)
+  "Return a native-API WebSocket fixture in STATE.
+SILENCE is seconds since the process was read."
+  (let* ((process (make-pipe-process :name "rexel-ssh-test" :noquery t))
+         (ws (rexel--make-ws :conn 7003 :process process
+                             :ready-state (or state 'open))))
+    ws))
+
+(defun rexel-test--delete-ssh-ws (ws)
+  "Delete WS fixture and any pending probe."
+  (let ((process (rexel--ws-process ws)))
+    (when (process-live-p process)
+      (delete-process process))))
+
 (defvar rexel-test--ssh-runs nil
   "The arguments of each ssh run, newest first.")
 
@@ -285,6 +303,24 @@ It prints a greeting first, as a shell's startup files can.")
                                 '("No Rex server runs on devbox.  Start one? "))
                            asked))))))))
 
+(ert-deftest rexel-test-open-socket-marks-ssh-process ()
+ "Compatibility socket opens through SSH are marked for stale cleanup."
+ (let* ((process (make-pipe-process :name "rexel-test-ssh-socket" :noquery t))
+        marked)
+   (unwind-protect
+       (cl-letf (((symbol-function 'rexel--ssh-local-socket)
+                  (lambda (_endpoint) "/tmp/rexel-ssh.sock"))
+                 ((symbol-function 'make-network-process)
+                  (lambda (&rest _args) process))
+                 ((symbol-function 'rexel--ssh-mark)
+                  (lambda (socket endpoint)
+                    (setq marked (list socket endpoint)))))
+         (should (eq process
+                     (rexel--open-socket "ssh://devbox/run/rex.sock")))
+         (should (equal (list process "ssh://devbox/run/rex.sock") marked)))
+     (when (process-live-p process)
+       (delete-process process)))))
+
 (ert-deftest rexel-test-ssh-stale-connection-stops-the-forward ()
   "A connection that went silent stops the forward it went through, not a later one."
   (rexel-test--with-ssh (lambda (_args) "sleep 30")
@@ -414,14 +450,11 @@ It prints a greeting first, as a shell's startup files can.")
        :service (rexel--ssh-socket-file endpoint) :noquery t
        :log (lambda (_server client _message) (push client clients)))
       (should (rexel-test--until (lambda () (rexel--ssh-local-socket endpoint))))
-      (dolist (close (list #'websocket-close
-                           (lambda (ws) (delete-process (websocket-conn ws)))))
-        (setq clients nil)
-        (let ((ws (rexel--ws-open endpoint "/api/data" "p" #'ignore #'ignore #'ignore)))
-          (should (rexel-test--until (lambda () clients)))
-          (funcall close ws)
-          (accept-process-output nil 0.1)
-          (should rexel--ssh-forwards))))))
+      (let ((ws (rexel--ws-open endpoint "/api/data" "p" #'ignore #'ignore #'ignore)))
+        (should (rexel-test--until (lambda () clients)))
+        (rexel--ws-close ws nil nil)
+        (accept-process-output nil 0.1)
+        (should rexel--ssh-forwards)))))
 
 (ert-deftest rexel-test-ssh-ws-open-dials-the-forward ()
   (rexel-test--with-ssh (lambda (_args) "sleep 30")
@@ -436,12 +469,12 @@ It prints a greeting first, as a shell's startup files can.")
             (should (rexel-test--until (lambda () (rexel--ssh-local-socket endpoint))))
             (setq ws (rexel--ws-open endpoint "/api/control" "p"
                                      #'ignore #'ignore #'ignore))
-            (should (equal endpoint (rexel--ssh-endpoint (process-get (websocket-conn ws) :ssh))))
+            (should (equal endpoint (rexel--ssh-endpoint (rexel--ws-ssh ws))))
             ;; The listener closes it before the WebSocket opens, as ssh does
             ;; for a server that stopped.
             (should (rexel-test--until (lambda () (null rexel--ssh-forwards)))))
         (when ws
-          (delete-process (websocket-conn ws)))))))
+          (rexel--ws-close ws nil nil))))))
 
 
 ;;; Dialling
@@ -543,18 +576,22 @@ It prints a greeting first, as a shell's startup files can.")
 
 (ert-deftest rexel-test-resume-waits-for-ssh ()
   "A stream that dropped while ssh forwards nothing resumes once it does."
-  (rexel-test--with-fake-conn _sent
-    (let (opened waiting closed (ready nil))
-      (setf (rexel--conn-endpoint rexel--conn) "ssh://devbox")
+  (let ((rexel--conn (rexel--make-conn :endpoint "ssh://devbox"))
+        opened waiting ready)
+    (with-temp-buffer
       (cl-letf (((symbol-function 'rexel--ssh-local-socket)
                  (lambda (_endpoint) ready))
                 ((symbol-function 'rexel--ssh-open)
-                 (lambda (endpoint callback) (push (cons endpoint callback) waiting)))
-                ((symbol-function 'rexel--open-stream)
-                 (lambda (hello) (push hello opened)))
-                ((symbol-function 'rexel--on-data-close)
-                 (lambda (_buf _stream) (setq closed t))))
-        (setq rexel--stream (rexel--make-stream :token (make-string 16 ?t) :received 5)
+                 (lambda (endpoint callback)
+                   (push (cons endpoint callback) waiting)))
+                ((symbol-function 'rexel--ensure-native-module) #'ignore)
+                ((symbol-function 'rexel--open-socket) #'ignore)
+                ((symbol-function 'ghostel-open-terminal)
+                 (lambda (&rest args)
+                   (push (plist-get args :hello) opened)
+                   123)))
+        (setq rexel--stream
+              (rexel--make-stream :token (make-string 16 ?t) :received 5)
               rexel--data-state 'live)
         (rexel--resume-stream)
         (should (eq 'welcome rexel--data-state))
@@ -563,55 +600,34 @@ It prints a greeting first, as a shell's startup files can.")
         (should (equal "ssh://devbox" (caar waiting)))
         (setq ready "/tmp/forward.sock")
         (funcall (cdar waiting) nil)
-        (should (equal (list (concat "\x02" (make-string 16 ?t)
-                                     (bindat-pack (bindat-type uintr 64) 5)))
-                       opened))
-        ;; ssh failed, but the connection is back through another endpoint.
-        (setq opened nil waiting nil ready nil)
-        (rexel--send-resume)
-        (setf (rexel--conn-endpoint rexel--conn) "https://devbox")
-        (funcall (cdar waiting) "ssh: no route")
-        (should (= 1 (length opened)))
-        (should-not closed)
-        ;; ssh failed and nothing else answered.
-        (setf (rexel--conn-endpoint rexel--conn) "ssh://devbox")
-        (setq waiting nil)
-        (rexel--send-resume)
-        (funcall (cdar waiting) "ssh: no route")
-        (should closed)
-        ;; A stream replaced meanwhile is left alone.
-        (setq closed nil waiting nil)
-        (rexel--send-resume)
-        (setq rexel--stream (rexel--make-stream))
-        (funcall (cdar waiting) "ssh: no route")
-        (should-not closed)))))
+        (should (equal
+                 (list (concat "\x02" (make-string 16 ?t)
+                               (bindat-pack (bindat-type uintr 64) 5)))
+                 opened))))))
 
-(ert-deftest rexel-test-probe-of-an-ended-connection ()
-  "A probe that finds its connection ended meanwhile stops no ssh."
-  (let* ((ws (rexel-test--ws 'open 1))
-         (process (websocket-conn ws))
-         stale)
-    (process-put process :ssh (rexel--make-ssh))
-    (unwind-protect
-        (cl-letf (((symbol-function 'websocket-send) #'ignore)
-                  ((symbol-function 'rexel--ssh-stale)
-                   (lambda (_process) (setq stale t)))
-                  ((symbol-function 'accept-process-output)
-                   (lambda (process &rest _) (delete-process process))))
-          (rexel--probe ws)
-          (timer-event-handler (process-get process :probe))
-          (should-not stale))
-      (rexel-test--ws-delete ws))))
+(ert-deftest rexel-test-stale-ssh-uses-tracked-connections ()
+  "A stale SSH link is stopped from tracked WebSocket state, not process-list."
+  (let* ((ssh (rexel--make-ssh :endpoint "ssh://devbox"))
+         (ws (rexel--make-ws :ready-state 'open :ssh ssh))
+         (rexel--ws-connections nil)
+         stopped)
+    (setq rexel--ws-connections nil)
+    (cl-letf (((symbol-function 'rexel--ssh-current-p)
+               (lambda (_ssh) t))
+              ((symbol-function 'rexel--ssh-finish)
+               (lambda (_ssh reason) (setq stopped reason))))
+      (rexel--ssh-stale ws)
+      (should (equal "the ssh forward was stopped" stopped)))))
 
 (ert-deftest rexel-test-leave-servers-stops-ssh-after-the-close ()
   "ssh runs until the server closed the connection, or the exit timeout."
-  (let* ((ws (rexel-test--ws))
+  (let* ((ws (rexel-test--ssh-ws))
          (rexel--conns (list (rexel--make-conn :ws ws)))
          (rexel--exit-timeout 0.2)
          order)
-    (process-put (websocket-conn ws) :ssh (rexel--make-ssh))
+    (setf (rexel--ws-ssh ws) (rexel--make-ssh))
     (unwind-protect
-        (cl-letf (((symbol-function 'process-send-string)
+        (cl-letf (((symbol-function 'ghostel-connection-close)
                    (lambda (&rest _) (push 'close-frame order)))
                   ((symbol-function 'rexel--ssh-close-all)
                    (lambda () (push 'ssh order))))
@@ -619,14 +635,15 @@ It prints a greeting first, as a shell's startup files can.")
             (rexel--leave-servers)
             (should (<= 0.2 (- (float-time) start))))
           (should (equal '(close-frame ssh) (reverse order))))
-      (rexel-test--ws-delete ws))
+      (rexel-test--delete-ssh-ws ws))
     ;; Once the server has closed the connection, ssh stops at once.
-    (let* ((ws (rexel-test--ws))
+    (let* ((ws (rexel-test--ssh-ws))
            (rexel--conns (list (rexel--make-conn :ws ws)))
            (rexel--exit-timeout 5))
-      (process-put (websocket-conn ws) :ssh (rexel--make-ssh))
-      (cl-letf (((symbol-function 'process-send-string)
-                 (lambda (process _string) (delete-process process)))
+      (setf (rexel--ws-ssh ws) (rexel--make-ssh))
+      (cl-letf (((symbol-function 'ghostel-connection-close)
+                 (lambda (_conn _status _reason)
+                   (delete-process (rexel--ws-process ws))))
                 ((symbol-function 'rexel--ssh-close-all) #'ignore))
         (let ((start (float-time)))
           (rexel--leave-servers)

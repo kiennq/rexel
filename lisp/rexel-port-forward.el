@@ -28,7 +28,6 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'url-parse)
-(require 'websocket)
 (require 'rexel-transfer)
 
 (defvar rexel--conn)
@@ -45,6 +44,10 @@
 (declare-function rexel--ready-p "rexel" (conn))
 (declare-function rexel--request "rexel" (conn method payload &optional callback))
 (declare-function rexel--error-string "rexel" (err))
+(declare-function rexel--ws-conn "rexel" (ws))
+(declare-function rexel--ws-close "rexel" (ws &optional status reason))
+(declare-function rexel--ws-ignore-close "rexel" (ws))
+(declare-function rexel--ws-send-binary "rexel" (ws bytes))
 (declare-function rexel--watched-write "rexel" (process on-stall write &optional size))
 (declare-function rexel--open-data-ws "rexel"
                   (protocol hello on-message on-close &optional conn))
@@ -763,8 +766,8 @@ One that names another client is ignored."
         (rexel--relay-ws relay)
         (rexel--open-data-ws
          "rex.data.bytes.v1" (rexel--hello ticket)
-         (lambda (_ws frame)
-           (rexel--on-relay-message relay (websocket-frame-payload frame)))
+         (lambda (_ws bytes)
+           (rexel--on-relay-message relay bytes))
          (lambda (_ws) (rexel--relay-close relay))
          (rexel--forward-conn (rexel--relay-forward relay)))))
 
@@ -780,7 +783,16 @@ empty one says that the other side sends no more."
            (rexel--relay-later relay 'out))
        (rexel--relay-close relay)))
     ('open
-     (rexel--relay-queue relay 'in (if (string-empty-p bytes) 'eof bytes)))))
+     (if (string-empty-p bytes)
+         (rexel--relay-queue relay 'in 'eof)
+       (if (> (+ (apply #'+
+                        (mapcar (lambda (item)
+                                  (if (stringp item) (length item) 0))
+                                (rexel--relay-in relay)))
+                 (length bytes))
+              rexel--relay-backlog-bytes)
+           (rexel--relay-close relay)
+         (rexel--relay-queue relay 'in bytes))))))
 
 (defun rexel--relay-queue (relay side &rest items)
   "Queue ITEMS for SIDE of RELAY and have that side's queue written.
@@ -795,10 +807,9 @@ item bytes or the symbol `eof'."
 
 (defun rexel--relay-later (relay side &optional delay)
   "Write what SIDE of RELAY has queued from a timer, after DELAY seconds.
-A message handler must not wait for room in a socket.  websocket.el
-decodes the frames of a read and then runs their handlers in turn; the
-filter running again inside such a wait would handle later frames before
-the rest of these."
+A message handler must not wait for room in a socket.  The native WebSocket
+decoder runs message handlers in turn; a filter running again inside such
+a wait would handle later frames before the rest of these."
   (unless (memq side (rexel--relay-busy relay))
     (push side (rexel--relay-busy relay))
     (run-at-time (or delay 0) nil
@@ -812,42 +823,58 @@ the rest of these."
 (defun rexel--relay-send (relay)
   "Write the next item queued for the stream of RELAY.
 Those after it go from a timer each, as an upload's chunks do: a message
-written before the server read the last one waits 20 ms for room in a Unix
-socket.  At `eof' the local connection is gone, and the stream is ended."
+written before the server read the last one waits 20 ms for room.
+At `eof' the stream sends one empty binary frame, then closes with 1000."
   (when (and (eq (rexel--relay-state relay) 'open)
              (not (memq 'out (rexel--relay-busy relay))))
     (if rexel--writes-overdue
         (rexel--relay-later relay 'out 0.01)
       (when-let* ((item (pop (rexel--relay-out relay))))
-        (let ((process (websocket-conn (rexel--relay-ws relay)))
-              (client (rexel--relay-client relay)))
+        (let ((ws (rexel--relay-ws relay))
+              (process (rexel--ws-conn (rexel--relay-ws relay)))
+              (client (rexel--relay-client relay))
+              accepted)
           (push 'out (rexel--relay-busy relay))
           (unwind-protect
               (condition-case nil
-                  (rexel--watched-write
-                   process (lambda () (rexel--relay-close relay))
-                   (lambda ()
-                     (process-send-string
-                      process
-                      (if (stringp item)
-                          (rexel--binary-frame item)
-                        ;; An empty message ends this side of the stream,
-                        ;; and a close frame of status 1000 under a zero
-                        ;; mask key the stream.
-                        (concat (rexel--binary-frame "")
-                                (unibyte-string #x88 #x82 0 0 0 0 3 232)))))
-                   (if (stringp item) (length item) 0))
-                (error (rexel--relay-close relay)))
+                  (setq accepted
+                        (rexel--watched-write
+                         process (lambda () (rexel--relay-close relay))
+                         (lambda ()
+                           (if (stringp item)
+                               (rexel--ws-send-binary ws item)
+                             (rexel--ws-ignore-close ws)
+                             (let ((empty-accepted
+                                    (rexel--ws-send-binary ws "")))
+                               (if empty-accepted
+                                   (progn
+                                     (rexel--ws-close ws 1000 "")
+                                     t)
+                                 nil))))
+                         (if (stringp item) (length item) 0)))
+                (error
+                 (setq accepted nil)
+                 (rexel--relay-close relay)))
             (setf (rexel--relay-busy relay)
                   (delq 'out (rexel--relay-busy relay))))
-          (when (and (stringp item)
-                     (< (cl-decf (rexel--relay-backlog relay) (length item))
-                        (/ rexel--relay-backlog-bytes 2))
-                     (eq (process-filter client) t)
-                     (process-live-p client))
-            (set-process-filter client #'rexel--relay-filter))
-          (when (rexel--relay-out relay)
-            (rexel--relay-later relay 'out (rexel--upload-pause process))))))))
+          (if accepted
+              (progn
+                (unless (stringp item)
+                  (rexel--relay-close relay))
+                (when (and (stringp item)
+                           (< (cl-decf (rexel--relay-backlog relay) (length item))
+                              (/ rexel--relay-backlog-bytes 2))
+                           (eq (process-filter client) t)
+                           (process-live-p client))
+                  (set-process-filter client #'rexel--relay-filter))
+                (when (and (eq (rexel--relay-state relay) 'open)
+                           (rexel--relay-out relay))
+                  (rexel--relay-later relay 'out (rexel--upload-pause ws))))
+            ;; The bounded native send queue was full.  Put this item back
+            ;; at the front and retry it without advancing backlog or offsets.
+            (when (eq (rexel--relay-state relay) 'open)
+              (push item (rexel--relay-out relay))
+              (rexel--relay-later relay 'out 0.01))))))))
 
 (defun rexel--relay-connecting-p (relay)
   "Return non-nil while the local connection of RELAY is being made."
@@ -863,13 +890,8 @@ nothing yet."
              (not (memq 'in (rexel--relay-busy relay)))
              (not (rexel--relay-connecting-p relay)))
     (let* ((client (rexel--relay-client relay))
-           (stream (websocket-conn (rexel--relay-ws relay)))
-           (filter (process-filter stream))
            items)
       (push 'in (rexel--relay-busy relay))
-      ;; A connection slower than its target holds the target back instead
-      ;; of filling Emacs.
-      (set-process-filter stream t)
       (unwind-protect
           (condition-case nil
               ;; What is queued during a write is written after it.
@@ -883,8 +905,6 @@ nothing yet."
                        (lambda () (process-send-string client item))
                        (length item))))))
             (error (rexel--relay-close relay)))
-        (when (process-live-p stream)
-          (set-process-filter stream filter))
         (setf (rexel--relay-busy relay)
               (delq 'in (rexel--relay-busy relay)))))))
 
@@ -899,7 +919,8 @@ nothing yet."
     (when-let* ((client (rexel--relay-client relay)))
       (delete-process client))
     (when-let* ((ws (rexel--relay-ws relay)))
-      (ignore-errors (delete-process (websocket-conn ws))))))
+      (rexel--ws-ignore-close ws)
+      (ignore-errors (rexel--ws-close ws nil nil)))))
 
 
 ;;; Listening ports

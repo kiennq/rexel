@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Transfer and port-forward streams use Ghostel's native WebSocket codec;
+  the third-party `websocket.el` dependency and standalone Ghostel Lisp
+  WebSocket facade are no longer required.
+- With a compatible Ghostel bundle, reloading its native module can migrate live Rex terminals without reconnecting.
+
 ## [0.8.0] — 2026-12-16
 
 ### Added

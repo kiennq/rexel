@@ -24,12 +24,23 @@ jobs:
         with:
           version: ${{ matrix.emacs_version }}
 
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: Install Ghostel
+        run: |
+          git clone --depth 1 --branch main https://github.com/kiennq/ghostel.git /tmp/ghostel
+          cd /tmp/ghostel
+          zig build --prefix . -Doptimize=ReleaseFast -Dcpu=baseline
+
       # ghostel requires compat, which Emacs < 30 doesn't ship.
       - name: Install compat
         run: git clone --depth 1 https://github.com/emacs-compat/compat.git /tmp/compat
 
       - name: Byte-compile and test
-        run: make EMACSFLAGS="-L /tmp/compat" byte-compile test
+        run: make GHOSTEL_DIR=/tmp/ghostel EMACSFLAGS="-L /tmp/compat" byte-compile test
 
   lint:
     runs-on: ubuntu-latest
@@ -39,5 +50,8 @@ jobs:
         with:
           version: '29.4'
 
+      - name: Install Ghostel
+        run: git clone --depth 1 --branch main https://github.com/kiennq/ghostel.git /tmp/ghostel
+
       - name: Run package-lint, checkdoc and the check for ghostel internals
-        run: make package-lint checkdoc ghostel-internals
+        run: make GHOSTEL_DIR=/tmp/ghostel package-lint checkdoc ghostel-internals

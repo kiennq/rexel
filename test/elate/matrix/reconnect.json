@@ -11,6 +11,7 @@
   "session": {"ui": "tty", "size": "120x36", "eval_file": ["../lib/rexel-setup.el"]},
   "steps": [
     {"group": "setup"},
+    {"eval": "(rexel-elate-use-fed-stream)"},
     {"eval": "(rexel-elate-start \"{{host}}\")"},
     {"wait": "until", "pred": "(rexel-elate-live-p)"},
     {"eval": "(delete-other-windows)"},

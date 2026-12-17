@@ -12,6 +12,29 @@
 (require 'rexel)
 (require 'rexel-test)
 
+(declare-function rexel--make-ws "rexel" (&rest fields))
+(declare-function rexel--ws-conn "rexel" (ws))
+(declare-function rexel--ws-close-status "rexel" (ws))
+
+(defun rexel-test--transfer-ws (&optional state _silence close-status)
+  "Return a native-API WebSocket fixture in STATE.
+SILENCE is seconds since the process was read; CLOSE-STATUS is the close
+status reported by the native decoder."
+  (let* ((process (make-pipe-process :name "rexel-transfer-test" :noquery t))
+         (ws (if close-status
+                 (rexel--make-ws :conn 7001 :process process
+                                 :ready-state (or state 'open)
+                                 :close-status close-status)
+               (rexel--make-ws :conn 7001 :process process
+                               :ready-state (or state 'open)))))
+    ws))
+
+(defun rexel-test--delete-transfer-ws (ws)
+  "Delete WS fixture and any pending probe."
+  (let ((process (rexel--ws-process ws)))
+    (when (process-live-p process)
+      (delete-process process))))
+
 (defmacro rexel-test--with-uploads (&rest body)
   "Run BODY in a block buffer of a fake connection to the host \"studio\".
 The variable `sent' collects the requests, `opened' a
@@ -24,27 +47,36 @@ The variable `sent' collects the requests, `opened' a
        (unwind-protect
            (cl-letf (((symbol-function 'rexel--ws-open)
                       (lambda (_endpoint _path _protocol &rest callbacks)
-                        (let ((ws (rexel-test--ws)))
+                        (let ((ws (rexel-test--transfer-ws)))
                           (push (cons ws callbacks) opened)
                           ws)))
-                     ((symbol-function 'websocket-send)
-                      (lambda (ws frame)
-                        (push (list ws (websocket-frame-opcode frame)
-                                    (websocket-frame-payload frame))
-                              frames)))
-                     ;; File chunks bypass `websocket-send'.
-                     ((symbol-function 'process-send-string)
-                      (lambda (process string)
-                        (let ((frame (websocket-read-frame string)))
-                          (should (= (length string)
-                                     (websocket-frame-length frame)))
-                          (push (list (process-get process :websocket)
-                                      (websocket-frame-opcode frame)
-                                      (websocket-frame-payload frame))
-                                frames)))))
+                     ((symbol-function 'ghostel-connection-send)
+                      (lambda (conn opcode payload)
+                        (let* ((open (seq-find
+                                      (lambda (entry)
+                                        (= conn (rexel--ws-conn (car entry))))
+                                      opened))
+                               (ws (and open (car open))))
+                          (when ws
+                            (push (list ws opcode payload) frames)))))
+                     ((symbol-function 'ghostel-connection-close)
+                      (lambda (conn status reason)
+                        (let* ((open (seq-find
+                                      (lambda (entry)
+                                        (= conn (rexel--ws-conn (car entry))))
+                                      opened))
+                               (ws (and open (car open))))
+                          (when (and ws status)
+                            (push (list ws 8
+                                        (concat (unibyte-string
+                                                 (ash status -8)
+                                                 (logand status #xff))
+                                                (encode-coding-string
+                                                 (or reason "") 'utf-8 t)))
+                                  frames))))))
              ,@body)
          (dolist (open opened)
-           (rexel-test--ws-delete (car open)))))))
+           (rexel-test--delete-transfer-ws (car open)))))))
 
 (defun rexel-test--upload-file (size)
   "Return a new temporary file of SIZE bytes."
@@ -77,27 +109,24 @@ The variable `sent' collects the requests, `opened' a
 (defun rexel-test--upload-welcome (open)
   "Open the data connection OPEN and welcome its HELLO."
   (pcase-let ((`(,ws ,on-open ,on-message ,_) open))
+    (setf (rexel--ws-ready-state ws) 'open)
     (funcall on-open ws)
     (funcall on-message ws
-             (make-websocket-frame
-              :opcode 'binary :completep t
-              :payload (concat (unibyte-string #x81) (make-string 31 0))))))
+             (concat (unibyte-string #x81) (make-string 31 0)))))
 
 (defun rexel-test--upload-close (open status)
   "Close the data connection OPEN with a close frame of STATUS.
 Without STATUS the connection just drops."
   (pcase-let ((`(,ws ,_ ,_ ,on-close) open))
     (when status
-      (rexel--upload-filter
-       (websocket-conn ws)
-       (unibyte-string #x88 2 (ash status -8) (logand status 255))))
+      (setf (rexel--ws-close-status ws) status))
     (funcall on-close ws)))
 
 (defun rexel-test--upload-payloads (frames ws)
   "Return the payloads of the binary FRAMES sent on WS, oldest first."
   (let (payloads)
     (pcase-dolist (`(,to ,opcode ,payload) frames)
-      (when (and (eq to ws) (eq opcode 'binary))
+      (when (and (eq to ws) (= opcode 2))
         (push payload payloads)))
     payloads))
 
@@ -187,8 +216,6 @@ Without STATUS the connection just drops."
           (rexel-test--upload-ticket rexel--conn (car sent))
           (let* ((open (car opened))
                  (ws (car open)))
-            (should (eq #'rexel--upload-filter
-                        (process-filter (websocket-conn ws))))
             (rexel-test--upload-welcome open)
             (rexel-test--run-upload-timers)
             (let ((payloads (rexel-test--upload-payloads frames ws)))
@@ -214,9 +241,9 @@ Without STATUS the connection just drops."
           (rexel--send-files (list file))
           (rexel-test--run-upload-timers)
           (rexel-test--upload-ticket rexel--conn (car sent))
-          (let ((process (websocket-conn (caar opened)))
+          (let ((ws (caar opened))
                 delays)
-            (process-put process :last-read 0)
+            (setf (rexel--ws-last-write ws) 0)
             (cl-letf* ((run-at-time (symbol-function 'run-at-time))
                        ((symbol-function 'run-at-time)
                         (lambda (time repeat function &rest args)
@@ -226,9 +253,9 @@ Without STATUS the connection just drops."
               (rexel-test--upload-welcome (car opened))
               (rexel-test--run-upload-timers))
             (should (equal '(0.001 0 0) (reverse delays)))
-            (should (> (process-get process :last-read) 0))
+            (should (> (rexel--ws-last-write ws) 0))
             (let ((rexel--upload-slice 0))
-              (should (= 0.001 (rexel--upload-pause process))))))
+              (should (= 0.001 (rexel--upload-pause ws))))))
       (delete-file file))))
 
 (ert-deftest rexel-test-upload-fails-when-connection-stalls ()
@@ -241,13 +268,13 @@ Without STATUS the connection just drops."
           (rexel--send-files (list file))
           (rexel-test--run-upload-timers)
           (rexel-test--upload-ticket rexel--conn (car sent))
-          (cl-letf (((symbol-function 'process-send-string)
-                     (lambda (process _string)
+          (cl-letf (((symbol-function 'ghostel-connection-send)
+                     (lambda (_conn _opcode _payload)
                        ;; Timers run while the send waits for room.
                        (rexel-test--expire (car rexel--writes))
                        (setq size (rexel--write-size (car rexel--writes))
-                             live (process-live-p process))
-                       (error "Output file descriptor is closed")))
+                             live nil)
+                       (error "Connection stalled")))
                     ((symbol-function 'message)
                      (lambda (format &rest args)
                        (push (apply #'format format args) messages))))
@@ -324,9 +351,7 @@ Without STATUS the connection just drops."
                     (pcase-let ((`(,ws ,on-open ,on-message ,_) (car opened)))
                       (funcall on-open ws)
                       (funcall on-message ws
-                               (make-websocket-frame
-                                :opcode 'binary :completep t
-                                :payload (unibyte-string #x82 1)))))
+                               (unibyte-string #x82 1))))
                   ;; The server breaks off the file being sent.
                   (lambda (_requests opened)
                     (rexel-test--upload-welcome (cadr opened))
@@ -337,8 +362,7 @@ Without STATUS the connection just drops."
                   ;; The connection ends in a frame too long to read.
                   (lambda (_requests opened)
                     (pcase-let ((`(,ws ,_ ,_ ,on-close) (car opened)))
-                      (process-put (websocket-conn ws) :upload-in
-                                   (unibyte-string #x82 127 0 0 0 1 0 0 0 0))
+                      (setf (rexel--ws-close-status ws) nil)
                       (funcall on-close ws)))
                   ;; A third file is refused.
                   (lambda (requests _opened)
@@ -360,7 +384,7 @@ Without STATUS the connection just drops."
             (should-not rexel--uploads)
             (should-not rexel--upload-queue)
             (dolist (open opened)
-              (should-not (process-live-p (websocket-conn (car open)))))
+              (should-not (rexel--ws-openp (car open))))
             (rexel-test--run-upload-timers)
             (should (= 3 (length sent)))))
       (delete-file file))))
@@ -375,7 +399,7 @@ Without STATUS the connection just drops."
           (rexel-test--upload-ticket rexel--conn (car sent))
           (rexel-test--upload-welcome (car opened))
           (should-not rexel--uploads)
-          (should-not (process-live-p (websocket-conn (caar opened)))))
+          (should-not (rexel--ws-openp (caar opened))))
       (delete-file file))))
 
 (ert-deftest rexel-test-upload-follows-symlink ()
@@ -404,26 +428,24 @@ Without STATUS the connection just drops."
           (rexel-test--upload-ticket rexel--conn (nth 1 sent))
           (rexel-test--upload-ticket rexel--conn (nth 0 sent))
           (let ((buf (current-buffer))
-                (first (car rexel--uploads))
+                (_first (car rexel--uploads))
                 (second (cadr rexel--uploads)))
             (funcall (nth 1 (car opened)) (caar opened))
             (funcall (nth 2 (car opened)) (caar opened)
-                     (make-websocket-frame
-                      :opcode 'binary :completep t
-                      :payload (concat (unibyte-string #x81) (make-string 31 0))))
+                     (concat (unibyte-string #x81) (make-string 31 0)))
             (setf (rexel--upload-state second) 'sending)
-            (cl-letf (((symbol-function 'process-send-string)
-                       (lambda (_process _string)
-                         (when (= 1 (cl-incf writes))
-                           ;; A write of another block runs in this wait.
-                           (let* ((outer (car rexel--writes))
-                                  (rexel--writes
-                                   (cons (rexel--make-write :process 'other)
-                                         rexel--writes)))
-                             (rexel-test--expire outer))
-                           (setq overdue rexel--writes-overdue)
-                           (rexel--upload-send-chunk buf second)
-                           (setq held writes)))))
+            (cl-letf (((symbol-function 'ghostel-connection-send)
+                       (lambda (_conn _opcode _payload)
+                           (when (= 1 (cl-incf writes))
+                             ;; A write of another block runs in this wait.
+                             (let* ((outer (car rexel--writes))
+                                    (rexel--writes
+                                     (cons (rexel--make-write :process 'other)
+                                           rexel--writes)))
+                               (rexel-test--expire outer))
+                             (setq overdue rexel--writes-overdue)
+                             (rexel--upload-send-chunk buf second)
+                             (setq held writes)))))
               (rexel-test--upload-welcome (cadr opened)))
             (should overdue)
             (should (= 1 held))
@@ -444,8 +466,8 @@ Without STATUS the connection just drops."
           (rexel--send-files (list file))
           (rexel-test--run-upload-timers)
           (rexel-test--upload-ticket rexel--conn (car sent))
-          (cl-letf (((symbol-function 'process-send-string)
-                     (lambda (_process _string)
+          (cl-letf (((symbol-function 'ghostel-connection-send)
+                     (lambda (_conn _opcode _payload)
                        (rexel--upload-fail (current-buffer) "cancelled")
                        (setq rexel--uploads (list (rexel--make-upload)))
                        (rexel-test--expire (car rexel--writes)))))
@@ -468,15 +490,13 @@ Without STATUS the connection just drops."
             (setq second (cadr rexel--uploads))
             (funcall (nth 1 (car opened)) (caar opened))
             (funcall (nth 2 (car opened)) (caar opened)
-                     (make-websocket-frame
-                      :opcode 'binary :completep t
-                      :payload (concat (unibyte-string #x81) (make-string 31 0))))
+                     (concat (unibyte-string #x81) (make-string 31 0)))
             (setf (rexel--upload-state second) 'sending)
-            (cl-letf (((symbol-function 'process-send-string)
-                       (lambda (_process _string)
-                         (when (= 1 (cl-incf writes))
-                           (rexel--upload-send-chunk buf second)
-                           (setq nested (list writes (length rexel--writes)))))))
+            (cl-letf (((symbol-function 'ghostel-connection-send)
+                       (lambda (_conn _opcode _payload)
+                           (when (= 1 (cl-incf writes))
+                             (rexel--upload-send-chunk buf second)
+                             (setq nested (list writes (length rexel--writes)))))))
               (rexel-test--upload-welcome (cadr opened)))
             (should (equal '(2 1) nested))
             (should (= 2 writes))
@@ -575,8 +595,9 @@ Without STATUS the connection just drops."
           (rexel--send-files (list file))
           (rexel-test--run-upload-timers)
           (rexel-test--upload-ticket rexel--conn (car sent))
-          (cl-letf (((symbol-function 'process-send-string)
-                     (lambda (&rest _) (error "Broken pipe"))))
+          (cl-letf (((symbol-function 'ghostel-connection-send)
+                     (lambda (_conn _opcode _payload)
+                       (error "Broken pipe"))))
             (rexel-test--upload-welcome (car opened)))
           (should-not rexel--uploads)
           (should-not (seq-find (lambda (timer)
@@ -593,15 +614,16 @@ Without STATUS the connection just drops."
           (rexel--send-files (list file))
           (rexel-test--run-upload-timers)
           (rexel-test--upload-ticket rexel--conn (car sent))
-          (cl-letf (((symbol-function 'process-send-string)
-                     (lambda (&rest _) (throw 'interrupted nil)))
+          (cl-letf (((symbol-function 'ghostel-connection-send)
+                     (lambda (_conn _opcode _payload)
+                       (throw 'interrupted nil)))
                     ((symbol-function 'message)
                      (lambda (format &rest args)
                        (push (apply #'format format args) messages))))
             (catch 'interrupted
               (rexel-test--upload-welcome (car opened))))
           (should-not rexel--uploads)
-          (should-not (process-live-p (websocket-conn (caar opened))))
+          (should-not (rexel--ws-openp (caar opened)))
           (should (string-match-p "interrupted" (car messages)))
           (should (= 1 (length messages))))
       (delete-file file))))
@@ -614,8 +636,8 @@ Without STATUS the connection just drops."
           (rexel--send-files (list file))
           (rexel-test--run-upload-timers)
           (rexel-test--upload-ticket rexel--conn (car sent))
-          (cl-letf (((symbol-function 'process-send-string)
-                     (lambda (&rest _)
+          (cl-letf (((symbol-function 'ghostel-connection-send)
+                     (lambda (_conn _opcode _payload)
                        (rexel-test--expire (car rexel--writes))
                        (throw 'interrupted nil)))
                     ((symbol-function 'message)
@@ -685,9 +707,7 @@ Without STATUS the connection just drops."
               (rexel-test--upload-ticket rexel--conn (nth 0 sent))
               (should (= 1 (length opened)))
               (funcall (nth 2 open) (car open)
-                       (make-websocket-frame
-                        :opcode 'binary :completep t
-                        :payload (concat (unibyte-string #x81) (make-string 31 0))))
+                       (concat (unibyte-string #x81) (make-string 31 0)))
               (should (eq 'welcome (rexel--upload-state upload)))
               (funcall (nth 3 open) (car open))
               (rexel--upload-send-chunk (current-buffer) upload))
@@ -853,8 +873,7 @@ first."
 (defun rexel-test--download-message (open payload)
   "Hand the binary message PAYLOAD to the data connection OPEN."
   (pcase-let ((`(,ws ,_ ,on-message ,_) open))
-    (funcall on-message ws (make-websocket-frame :opcode 'binary :completep t
-                                                 :payload payload))))
+    (funcall on-message ws payload)))
 
 (defun rexel-test--file-bytes (file)
   "Return the bytes of FILE."
@@ -946,7 +965,7 @@ first."
                        "rexel: download of c.bin failed: cancelled")
                      (seq-take said 3)))
       (dolist (open opened)
-        (should-not (process-live-p (websocket-conn (car open)))))
+        (should-not (rexel--ws-openp (car open))))
       (should-not (directory-files dir nil "[^.]"))
       (should-not rexel--downloads)
       ;; What still arrives changes nothing, and c.bin's ticket is not used.
@@ -973,7 +992,7 @@ first."
       (pcase-let ((`(,ws ,on-open ,_ ,_) (car opened)))
         (funcall on-open ws)
         (rexel-test--download-message (car opened) (unibyte-string #x82 1))
-        (should-not (process-live-p (websocket-conn ws))))
+        (should-not (rexel--ws-openp ws)))
       (should (equal (concat "rexel: download of log.bin failed: "
                              "data connection rejected, reason 1")
                      (car said)))
@@ -1016,8 +1035,7 @@ first."
     (let* ((cache (make-hash-table :test #'equal))
            (table (rexel--file-table (current-buffer) cache))
            asked)
-      (cl-letf (((symbol-function 'process-live-p) #'always)
-                ((symbol-function 'accept-process-output)
+      (cl-letf (((symbol-function 'accept-process-output)
                  (lambda (&rest _)
                    (let ((args (rexel-test--upload-args (car sent))))
                      (should (eq t (alist-get 'files args)))
@@ -1089,45 +1107,29 @@ first."
         (rexel--upload-next (current-buffer))
         (should (= 1 started))))))
 
-(ert-deftest rexel-test-binary-frame ()
-  "A frame is final, binary and masked with a zero key."
-  (should (equal (unibyte-string #x82 #x80 0 0 0 0) (rexel--binary-frame "")))
-  (should (equal (concat (unibyte-string #x82 #xfd 0 0 0 0) (make-string 125 ?x))
-                 (rexel--binary-frame (make-string 125 ?x))))
-  (should (equal (concat (unibyte-string #x82 #xfe 0 126 0 0 0 0)
-                         (make-string 126 ?x))
-                 (rexel--binary-frame (make-string 126 ?x))))
-  (let* ((payload (apply #'unibyte-string (mapcar (lambda (i) (% i 256))
-                                                  (number-sequence 0 4095))))
-         (bytes (rexel--binary-frame payload))
-         (frame (websocket-read-frame bytes)))
-    (should-not (multibyte-string-p bytes))
-    (should (equal (unibyte-string #x82 #xfe 16 0 0 0 0 0) (substring bytes 0 8)))
-    (should (eq 'binary (websocket-frame-opcode frame)))
-    (should (websocket-frame-completep frame))
-    (should (equal payload (websocket-frame-payload frame)))))
-
-(ert-deftest rexel-test-close-status ()
-  (let ((welcome (concat (unibyte-string #x82 32 #x81) (make-string 31 0)))
-        (ping (concat (unibyte-string #x89 5) "hello"))
-        (long (concat (unibyte-string #x82 126 1 44) (make-string 300 ?x)))
-        (close (concat (unibyte-string #x88 26 #x0f #xa6)
-                       "data stream broke a rule")))
-    (should (= 4006 (rexel--close-status (concat welcome ping long ping close))))
-    (should (= 1000 (rexel--close-status
-                     (concat "HTTP/1.1 101 Switching Protocols\r\n"
-                             "Upgrade: websocket\r\n\r\n"
-                             welcome (unibyte-string #x88 2 3 #xe8)))))
-    (should (= 1005 (rexel--close-status (unibyte-string #x88 0))))
-    (should-not (rexel--close-status (concat welcome ping)))
-    (should-not (rexel--close-status ""))
-    ;; Cut off inside the close frame, its length, and the handshake.
-    (should-not (rexel--close-status (concat welcome (substring close 0 3))))
-    (should-not (rexel--close-status (concat welcome (unibyte-string #x88))))
-    (should-not (rexel--close-status (concat ping (substring long 0 2))))
-    (should-not (rexel--close-status "HTTP/1.1 101 Switching"))
-    ;; A length websocket.el refuses to read.
-    (should-not (rexel--close-status (unibyte-string #x82 127 0 0 0 1 0 0 0 0)))))
+(ert-deftest rexel-test-upload-queue-full-retries-same-offset ()
+  "A full bounded send queue leaves UPLOAD's sent offset unchanged."
+  (let* ((file (rexel-test--upload-file 10))
+         (ws (rexel--make-ws :conn 7001 :ready-state 'open))
+         (upload (rexel--make-upload :file file :size 10 :sent 0
+                                    :state 'sending :ws ws))
+         retry)
+    (unwind-protect
+        (with-temp-buffer
+          (setq rexel--uploads (list upload))
+          (cl-letf (((symbol-function 'ghostel-connection-send)
+                     (lambda (_conn _opcode _payload) nil))
+                    ((symbol-function 'run-at-time)
+                     (lambda (time repeat function &rest args)
+                       (when (eq function #'rexel--upload-send-chunk)
+                         (setq retry (list time repeat function args)))))
+                    ((symbol-function 'cancel-timer) #'ignore))
+            (rexel--upload-write (current-buffer) upload))
+          (should (= 0 (rexel--upload-sent upload)))
+          (should (eq 'sending (rexel--upload-state upload)))
+          (should (eq #'rexel--upload-send-chunk
+                      (nth 2 retry))))
+      (delete-file file))))
 
 (provide 'rexel-transfer-test)
 ;;; rexel-transfer-test.el ends here

@@ -17,7 +17,6 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'ghostel)
-(require 'websocket)
 
 (defvar rexel--conn)
 (defvar rexel--session-id)
@@ -33,7 +32,14 @@
 (declare-function rexel--ready-p "rexel" (conn))
 (declare-function rexel--request "rexel" (conn method payload &optional callback))
 (declare-function rexel--error-string "rexel" (err))
-(declare-function rexel--ws-filter "rexel" (process output))
+(declare-function rexel--ws-conn "rexel" (ws))
+(declare-function rexel--ws-close "rexel" (ws &optional status reason))
+(declare-function rexel--ws-send-binary "rexel" (ws bytes))
+(declare-function rexel--ws-note-write "rexel" (ws time))
+(declare-function rexel--ws-last-write "rexel" (cl-x) t)
+(declare-function rexel--ws-process "rexel" (cl-x) t)
+(declare-function rexel--ws-ready-state "rexel" (cl-x) t)
+(declare-function rexel--ws-close-status "rexel" (ws))
 (declare-function rexel--write-p "rexel" (cl-x) t)
 (declare-function rexel--watched-write "rexel" (process on-stall write &optional size))
 (declare-function rexel--open-data-ws "rexel" (protocol hello on-message on-close))
@@ -211,11 +217,9 @@ With BATCH, UPLOAD is file INDEX of COUNT in the batch of that ID."
   "Connect the stream of UPLOAD in BUF to the data endpoint and send HELLO."
   (let ((ws (rexel--open-data-ws
              "rex.data.bytes.v1" hello
-             (lambda (_ws frame)
-               (rexel--on-upload-message buf upload
-                                         (websocket-frame-payload frame)))
+             (lambda (_ws bytes)
+               (rexel--on-upload-message buf upload bytes))
              (lambda (ws) (rexel--on-upload-close buf upload ws)))))
-    (set-process-filter (websocket-conn ws) #'rexel--upload-filter)
     (setf (rexel--upload-ws upload) ws
           (rexel--upload-state upload) 'welcome)))
 
@@ -223,41 +227,6 @@ With BATCH, UPLOAD is file INDEX of COUNT in the batch of that ID."
   "Return non-nil if UPLOAD is part of the batch in progress in BUF."
   (and (buffer-live-p buf)
        (memq upload (buffer-local-value 'rexel--uploads buf))))
-
-(defun rexel--upload-filter (process output)
-  "Keep the OUTPUT of an upload connection's PROCESS and pass it on.
-websocket.el drops the status of a close frame; `rexel--close-status'
-reads it from the kept bytes, which are few: a handshake and pings."
-  (process-put process :upload-in
-               (concat (process-get process :upload-in) output))
-  (rexel--ws-filter process output))
-
-(defun rexel--close-status (bytes)
-  "Return the status of the close frame in BYTES, or nil if they have none.
-BYTES are all a server sent on a WebSocket, with or without its
-handshake response.  A close frame without a status gives 1005.
-Frames websocket.el cannot read end the search."
-  (let ((pos (if (string-prefix-p "HTTP/" bytes)
-                 (+ 4 (or (string-search "\r\n\r\n" bytes) (length bytes)))
-               0))
-        (total (length bytes))
-        status)
-    (ignore-error websocket-unparseable-frame
-      (catch 'websocket-incomplete-frame
-        (while (and (not status) (< pos total))
-          (let* ((len (websocket-get-payload-len
-                       (substring bytes (1+ pos) (min total (+ pos 10)))))
-                 (start (+ pos 1 (cdr len)))
-                 (end (+ start (car len))))
-            (when (> end total)
-              (throw 'websocket-incomplete-frame nil))
-            (when (= 8 (logand 15 (aref bytes pos)))
-              (setq status (if (< (car len) 2)
-                               1005
-                             (logior (ash (aref bytes start) 8)
-                                     (aref bytes (1+ start))))))
-            (setq pos end)))))
-    status))
 
 (defun rexel--on-upload-message (buf upload bytes)
   "Handle BYTES, the server's answer to the HELLO of UPLOAD in BUF."
@@ -290,14 +259,14 @@ them done, report it and start the next batch."
         (setf (rexel--upload-state upload) 'sending)
         (rexel--upload-send-chunk buf upload))))))
 
-(defun rexel--upload-pause (process)
-  "Return the seconds to wait before the next chunk goes to PROCESS.
-Timers due at once run in a row and Emacs reads no process output between
-them, so once per `rexel--upload-slice' the next chunk waits 1 ms."
+(defun rexel--upload-pause (ws)
+  "Return the seconds to wait before the next chunk of WS.
+Timers due at once run in a row, so once per `rexel--upload-slice'
+the next chunk waits 1 ms."
   (let ((now (float-time)))
-    (if (< (- now (or (process-get process :upload-paused) 0)) rexel--upload-slice)
+    (if (< (- now (or (rexel--ws-last-write ws) 0)) rexel--upload-slice)
         0
-      (process-put process :upload-paused now)
+      (rexel--ws-note-write ws now)
       0.001)))
 
 (defun rexel--upload-send-chunk (buf upload)
@@ -325,10 +294,9 @@ A chunk waits while `rexel--writes-overdue' holds writes."
 
 (defun rexel--upload-write (buf upload)
   "Write the next chunk of UPLOAD in BUF and schedule the one after it.
-An empty message after the last chunk ends the file.  Emacs reads no keys
-while a chunk waits for room in the socket, so a chunk that stalls (see
-`rexel--watched-write') fails the batch."
-  (let* ((process (websocket-conn (rexel--upload-ws upload)))
+An empty binary message after the last chunk ends the file."
+  (let* ((ws (rexel--upload-ws upload))
+         (process (rexel--ws-conn ws))
          (sent (rexel--upload-sent upload))
          (end (min (rexel--upload-size upload)
                    (+ sent rexel--upload-chunk-bytes)))
@@ -340,47 +308,37 @@ while a chunk waits for room in the socket, so a chunk that stalls (see
                   (buffer-string))))
     (unless (= (length chunk) (- end sent))
       (error "File changed during the upload"))
-    (rexel--watched-write
-     process
-     (lambda ()
-       (when (rexel--upload-current-p buf upload)
-         (rexel--upload-fail buf (format "%s: the connection stalled"
-                                         (rexel--upload-name upload)))))
-     (lambda ()
-       (process-send-string process (rexel--binary-frame chunk)))
-     (length chunk))
-    ;; A ping would wait behind the file's data; a chunk the socket
-    ;; took shows the connection alive.
-    (process-put process :last-read (float-time))
-    (if (= sent end)
-        (setf (rexel--upload-state upload) 'ending)
-      (setf (rexel--upload-sent upload) end)
-      (with-current-buffer buf
-        (when rexel--upload-reporter
-          (progress-reporter-update
-           rexel--upload-reporter
-           (apply #'+ (mapcar #'rexel--upload-sent rexel--uploads)))))
-      (run-at-time (rexel--upload-pause process) nil
-                   #'rexel--upload-send-chunk buf upload))))
-
-(defun rexel--binary-frame (payload)
-  "Return a client's binary WebSocket frame holding the unibyte PAYLOAD.
-PAYLOAD is shorter than 65536 bytes.  The mask key is zero, which leaves
-the payload as it is; masking it in `websocket-encode-frame' would take
-most of an upload's time."
-  (let ((len (length payload)))
-    (concat (if (< len 126)
-                (unibyte-string #x82 (logior #x80 len))
-              (unibyte-string #x82 #xfe (ash len -8) (logand len #xff)))
-            "\0\0\0\0" payload)))
+    (let ((accepted
+           (rexel--watched-write
+            process
+            (lambda ()
+              (when (rexel--upload-current-p buf upload)
+                (rexel--upload-fail buf (format "%s: the connection stalled"
+                                                (rexel--upload-name upload)))))
+            (lambda () (rexel--ws-send-binary ws chunk))
+            (length chunk))))
+      (if accepted
+          (if (= sent end)
+              (setf (rexel--upload-state upload) 'ending)
+            (setf (rexel--upload-sent upload) end)
+            (with-current-buffer buf
+              (when rexel--upload-reporter
+                (progress-reporter-update
+                 rexel--upload-reporter
+                 (apply #'+ (mapcar #'rexel--upload-sent rexel--uploads)))))
+            (run-at-time (rexel--upload-pause ws) nil
+                         #'rexel--upload-send-chunk buf upload))
+        ;; Ghostel's bounded native send queue was full.  Leave SENT unchanged
+        ;; and retry this same chunk instead of advancing the file offset.
+        (when (rexel--upload-current-p buf upload)
+          (run-at-time 0.01 nil #'rexel--upload-send-chunk buf upload))))))
 
 (defun rexel--on-upload-close (buf upload ws)
   "Handle the close of WS, the connection of UPLOAD in BUF.
 The server closes with status 1000 once it has the file, and the last of
 a batch after typing the paths.  Any other close fails the batch."
   (when (rexel--upload-current-p buf upload)
-    (let ((status (rexel--close-status
-                   (or (process-get (websocket-conn ws) :upload-in) ""))))
+    (let ((status (rexel--ws-close-status ws)))
       (if (and (eql status 1000) (eq (rexel--upload-state upload) 'ending))
           (progn
             (setf (rexel--upload-state upload) 'done)
@@ -411,10 +369,10 @@ the batch, so no path is typed."
         ;; Forgotten first, so that the closes below are ignored.
         (setq rexel--upload-queue nil)
         (let ((uploads (rexel--upload-end)))
-          ;; A close frame would wait for room in a stalled connection.
+        ;; Abort stalled transfers immediately; no close frame waits behind data.
           (dolist (upload uploads)
             (when-let* ((ws (rexel--upload-ws upload)))
-              (ignore-errors (delete-process (websocket-conn ws)))))
+            (ignore-errors (rexel--ws-close ws nil nil))))
           (message "rexel: %s: upload failed: %s" (buffer-name) reason))))))
 
 
@@ -471,9 +429,8 @@ RESULT is the answer to `download_begin' for this buffer's block."
         (rexel--download-ws download)
         (rexel--open-data-ws
          "rex.data.bytes.v1" (rexel--hello (alist-get 'ticket result))
-         (lambda (_ws frame)
-           (rexel--on-download-message download
-                                       (websocket-frame-payload frame)))
+         (lambda (_ws bytes)
+           (rexel--on-download-message download bytes))
          (lambda (_ws) (rexel--download-fail download "connection lost")))))
 
 (defun rexel--on-download-message (download bytes)
@@ -524,7 +481,7 @@ The file keeps the modes of the one it replaces."
     (setf (rexel--download-state download) 'failed)
     (setq rexel--downloads (delq download rexel--downloads))
     (when-let* ((ws (rexel--download-ws download)))
-      (ignore-errors (delete-process (websocket-conn ws))))
+      (ignore-errors (rexel--ws-close ws nil nil)))
     (when-let* ((temp (rexel--download-temp download)))
       (ignore-errors (delete-file temp)))
     (message "rexel: download of %s failed: %s"
@@ -564,7 +521,8 @@ directory of the block's foreground process, and an empty one as that
 directory.  CACHE is a hash table that keeps the answers by DIR.
 Return nil when none arrives within `rexel--list-dir-timeout' seconds."
   (when (rexel--ready-p rexel--conn)
-    (let ((process (websocket-conn (rexel--conn-ws rexel--conn))))
+    (let* ((ws (rexel--conn-ws rexel--conn))
+           (process (rexel--ws-process ws)))
       (unless (gethash dir cache)
         (puthash dir 'requested cache)
         (rexel--request
@@ -584,13 +542,15 @@ Return nil when none arrives within `rexel--list-dir-timeout' seconds."
                     cache))))
       (let ((end (+ (float-time) rexel--list-dir-timeout)))
         (while (and (eq (gethash dir cache) 'requested)
-                    (process-live-p process)
+                    (memq (rexel--ws-ready-state ws) '(connecting open))
                     (< (float-time) end))
-          (accept-process-output process 0.05)))
+          (if (processp process)
+              (accept-process-output process 0.05)
+            (accept-process-output nil 0.05))))
       (let ((answer (gethash dir cache)))
         (cond ((consp answer) answer)
-              ;; The answer is lost with its connection.
-              ((not (process-live-p process)) (remhash dir cache) nil))))))
+              ;; The answer is lost with its connection or timeout.
+              (t (remhash dir cache) nil))))))
 
 (defun rexel--file-path (string)
   "Return the path that STRING, typed as a file name, stands for.

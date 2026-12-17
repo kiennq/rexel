@@ -21,12 +21,18 @@
 
 (defvar rexel-autostart-server)
 (defvar rexel--connect-timeout)
+(defvar rexel--ws-connections)
 
 (declare-function rexel--parse-json "rexel" (string))
 (declare-function rexel--normalize-endpoint "rexel" (address))
 (declare-function rexel--unix-sockets-p "rexel" ())
 (declare-function rexel--prompt-later "rexel" (function))
 (declare-function rexel--write-earliest "rexel" (process))
+(declare-function rexel--ws-p "rexel" (cl-x) t)
+(declare-function rexel--ws-ssh "rexel" (cl-x) t)
+(declare-function rexel--ws-ready-state "rexel" (cl-x) t)
+(declare-function rexel--ws-conn "rexel" (cl-x) t)
+(declare-function rexel--ws-process "rexel" (cl-x) t)
 
 (cl-defstruct (rexel--ssh (:constructor rexel--make-ssh))
   "The ssh forward of the server at the ssh:// ENDPOINT.
@@ -322,18 +328,41 @@ Do nothing unless SSH is still its endpoint's forward."
   "Note on the connection PROCESS that it goes through ENDPOINT's forward."
   (process-put process :ssh (rexel--ssh-get endpoint)))
 
-(defun rexel--ssh-stale (process)
-  "Stop the ssh forward the connection PROCESS went through, if it still runs.
-It is left running while a connection through it is written to."
-  (let ((ssh (process-get process :ssh)))
-    (when (and ssh (rexel--ssh-current-p ssh)
-               ;; The connections through an ssh share one link: the silence
-               ;; can be that write's bytes going first.
-               (not (cl-some (lambda (other)
-                               (and (eq ssh (process-get other :ssh))
-                                    (process-live-p other)
-                                    (rexel--write-earliest other)))
-                             (process-list))))
+(defun rexel--ssh-stale (connection)
+  "Stop the ssh forward CONNECTION went through if no tracked write uses it.
+CONNECTION is a Rexel WebSocket or, for compatibility, an Emacs process."
+  (let* ((ws (and (fboundp 'rexel--ws-p)
+                  (rexel--ws-p connection)
+                  connection))
+         (process (cond
+                   (ws (rexel--ws-process ws))
+                   ((processp connection) connection)))
+         (ssh (cond
+                (ws
+                 (or (rexel--ws-ssh ws)
+                     (and (processp process)
+                          (process-get process :ssh))))
+                ((processp connection)
+                 (process-get connection :ssh))))
+         (busy
+          (or (and (processp process)
+                   (rexel--write-earliest process))
+              (and ws (integerp (rexel--ws-conn ws))
+                   (rexel--write-earliest (rexel--ws-conn ws)))
+              (cl-some
+               (lambda (other)
+                 (let* ((other-process (rexel--ws-process other))
+                        (other-ssh
+                         (or (rexel--ws-ssh other)
+                             (and (processp other-process)
+                                  (process-get other-process :ssh))))
+                        (key (or other-process (rexel--ws-conn other))))
+                   (and (eq ssh other-ssh)
+                        (memq (rexel--ws-ready-state other)
+                              '(connecting open))
+                        (rexel--write-earliest key))))
+               rexel--ws-connections))))
+    (when (and ssh (rexel--ssh-current-p ssh) (not busy))
       (rexel--ssh-finish ssh "the ssh forward was stopped"))))
 
 (defun rexel--ssh-close-all ()

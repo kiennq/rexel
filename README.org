@@ -32,7 +32,7 @@ session at the same time.
 * Quick start
 
 You need a Rex server (on macOS the Rex app includes one) and, from
-MELPA, ghostel and websocket.  Rexel itself is not on MELPA yet; on Emacs
+MELPA, ghostel.  Rexel itself is not on MELPA yet; on Emacs
 30 and later:
 
 #+begin_src emacs-lisp
@@ -94,8 +94,10 @@ The rest of this document covers each part in detail.
   =rexel-autostart-server= to =ask= to be asked first or =nil= to never start
   one.  With systemd, =systemctl --user enable --now rex.socket= starts your
   own server on demand instead.
-- [[https://github.com/dakra/ghostel][Ghostel]] 0.69.0 or later, with its native module.
-- [[https://github.com/ahyatt/emacs-websocket][websocket]] 1.15 or later.
+- [[https://github.com/kiennq/ghostel][Ghostel]] 0.70.0 or later, with a matching built native module.
+  Update Ghostel and Rexel together.  Rexel uses Ghostel's native WebSocket
+  transport; neither a third-party =websocket.el= package nor a standalone
+  Ghostel Lisp WebSocket facade is used.
 - Emacs 28.1 or later with native JSON support (=json-serialize=): built in
   since Emacs 30, libjansson on 28 and 29.
 - For =consult-rexel=, [[https://github.com/minad/consult][consult]] 1.5 or later.  It uses [[https://github.com/oantolin/embark][Embark]] and
@@ -165,9 +167,9 @@ named =*rex:SESSION@HOST:TAB*=.
 
 ** Windows
 
-Rex on Windows listens on a named pipe, which Emacs cannot open, so rexel
-connects to a TCP address of this machine's server.  Have the server
-listen on one:
+Rex on Windows listens on a named pipe.  Rexel uses Ghostel's native
+WebSocket transport to connect to it directly; no TCP listener is needed.
+If you prefer a plain TCP listener for this machine's server, configure one:
 
 #+begin_src emacs-lisp
 (setq rexel-server-arguments
@@ -1038,7 +1040,6 @@ the program's own record is the empty string.
 | =rexel-autostart-server=              | =t=                        | Start a missing server here or over ssh: =t=, =ask= or =nil= |
 | =rexel-program=                       | ="rex"=                    | The Rex command-line program                           |
 | =rexel-server-arguments=              | =nil=                      | More arguments for =rex server start=                    |
-
 Block buffers run =rexel-block-mode=, whose hook =rexel-block-mode-hook= runs
 in each new one.
 
@@ -1059,9 +1060,12 @@ by a sleep or a network change recovers too.
 Rex streams each terminal to its clients as a libghostty snapshot followed
 by the raw PTY bytes.  Ghostel runs libghostty, so Rexel feeds that stream
 straight into a ghostel buffer's terminal engine instead of emulating a
-terminal of its own; keystrokes travel back over Rex's control API.  Both
-connections are WebSockets, on the server's Unix socket or its network
-address.
+terminal of its own; keystrokes travel back over Rex's control API.  Terminal
+streams always use Ghostel's native WebSocket implementation; there is no
+third-party or Lisp-only transport option.  SSH forwarding, TLS/HTTPS,
+Unix sockets and plain HTTP remain supported at the existing endpoints.
+Control and data connections use the native WebSocket codec on the server's
+Unix socket or network address.
 
 * Related packages
 
@@ -1073,3 +1077,18 @@ address.
 =make= byte-compiles, runs the tests and lints, =consult-rexel= included.  The tests cover what runs
 without a server.  =test/elate/run.sh= drives rexel in a sandboxed Emacs
 against this machine's Rex server; see =test/elate/README.md=.
+
+Update Ghostel first, then Rexel.  The build needs matching Ghostel Lisp
+sources and a built native module.  In a source checkout, build it with
+=zig build --prefix . -Doptimize=ReleaseFast -Dcpu=baseline=.  The build
+shallow-clones =GHOSTEL_REPO= at =GHOSTEL_REF= only when the destination is
+absent.  Its defaults are the =kiennq/ghostel= fork and =main=.  Set
+=GHOSTEL_DIR= to an existing matching checkout to use it as-is; missing
+native modules are reported rather than fetched or replaced.  Override
+=GHOSTEL_NATIVE_DIR= when modules are installed outside
+=GHOSTEL_DIR/bin=.  Override =GHOSTEL_REPO= and =GHOSTEL_REF= together only
+for paired work.  ELATE
+mirrors these defaults in =REXEL_ELATE_GHOSTEL_REPO= and
+=REXEL_ELATE_GHOSTEL_REF=, and =REXEL_ELATE_GHOSTEL= selects an existing
+checkout with a matching native build.  =REXEL_ELATE_GHOSTEL_NATIVE_DIR=
+defaults to that checkout's =bin= directory.

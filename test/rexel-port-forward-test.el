@@ -13,11 +13,44 @@
 (require 'rexel)
 (require 'rexel-test)
 
+(declare-function rexel--make-ws "rexel" (&rest fields))
+(declare-function rexel--ws-conn "rexel" (ws))
+
 (defvar rexel-test--opened nil
   "The data connections a test opened, see `rexel-test--with-forwards'.")
 
 (defvar rexel-test--frames nil
   "The frames a test sent on data connections, see `rexel-test--with-forwards'.")
+
+(defun rexel-test--forward-ws (&optional state _silence)
+  "Return a native-API WebSocket fixture in STATE.
+SILENCE is seconds since the process was read."
+  (let* ((process (make-pipe-process :name "rexel-forward-test" :noquery t))
+         (ws (rexel--make-ws :conn 7002 :process process
+                             :ready-state (or state 'open))))
+    ws))
+
+(defun rexel-test--delete-forward-ws (ws)
+  "Delete the process of WS fixture."
+  (let ((process (rexel--ws-process ws)))
+    (when (process-live-p process)
+      (delete-process process))))
+
+(ert-deftest rexel-test-relay-queue-full-retries-item ()
+  "A full bounded relay send queue keeps the item and backlog unchanged."
+  (let* ((ws (rexel--make-ws :conn 7002 :ready-state 'open))
+         (relay (rexel--make-relay :ws ws :state 'open
+                                   :out '("bytes") :backlog 5))
+         (rexel--writes-overdue nil))
+    (cl-letf (((symbol-function 'ghostel-connection-send)
+               (lambda (_conn _opcode _payload) nil))
+              ((symbol-function 'run-at-time)
+               (lambda (&rest _args) nil))
+              ((symbol-function 'cancel-timer) #'ignore))
+      (rexel--relay-send relay))
+    (should (equal '("bytes") (rexel--relay-out relay)))
+    (should (= 5 (rexel--relay-backlog relay)))
+    (should (equal '(out) (rexel--relay-busy relay)))))
 
 (defmacro rexel-test--with-forwards (sent buf &rest body)
   "Run BODY in BUF, a block buffer of a fake connection to the host \"studio\".
@@ -27,7 +60,6 @@ each frame sent on one in `rexel-test--frames', all newest first; a close
 frame's payload is its status."
   (declare (indent 2))
   `(let ((rexel--forwards nil)
-         (send (symbol-function 'process-send-string))
          (rexel-test--opened nil)
          (rexel-test--frames nil))
      (rexel-test--with-block-buffer ,sent ,buf
@@ -35,34 +67,35 @@ frame's payload is its status."
        (unwind-protect
            (cl-letf (((symbol-function 'rexel--ws-open)
                       (lambda (_endpoint _path _protocol &rest callbacks)
-                        (let ((ws (rexel-test--ws)))
+                        (let ((ws (rexel-test--forward-ws)))
                           (push (cons ws callbacks) rexel-test--opened)
                           ws)))
-                     ((symbol-function 'websocket-send)
-                      (lambda (ws frame)
-                        (push (list ws (websocket-frame-opcode frame)
-                                    (websocket-frame-payload frame))
-                              rexel-test--frames)))
-                     ;; A relay writes its rexel-test--frames itself.
-                     ((symbol-function 'process-send-string)
-                      (lambda (process string)
-                        (if-let* ((ws (process-get process :websocket)))
-                            (while (not (string-empty-p string))
-                              (let* ((frame (websocket-read-frame string))
-                                     (close (eq (websocket-frame-opcode frame) 'close)))
-                                ;; websocket.el reads no status from a
-                                ;; close frame, which ends a write.
-                                (push (list ws (websocket-frame-opcode frame)
-                                            (if close
-                                                (substring string -2)
-                                              (websocket-frame-payload frame)))
-                                      rexel-test--frames)
-                                (setq string
-                                      (if close
-                                          ""
-                                        (substring
-                                         string (websocket-frame-length frame))))))
-                          (funcall send process string)))))
+                     ((symbol-function 'ghostel-connection-send)
+                      (lambda (conn opcode payload)
+                       (let* ((open (seq-find
+                                     (lambda (entry)
+                                       (= conn (rexel--ws-conn (car entry))))
+                                     rexel-test--opened))
+                              (ws (and open (car open))))
+                         (when ws
+                           (push (list ws opcode payload)
+                                 rexel-test--frames)))))
+                     ((symbol-function 'ghostel-connection-close)
+                     (lambda (conn status reason)
+                       (let* ((open (seq-find
+                                     (lambda (entry)
+                                       (= conn (rexel--ws-conn (car entry))))
+                                     rexel-test--opened))
+                              (ws (and open (car open))))
+                         (when (and ws status)
+                           (push (list ws 8
+                                       (concat (unibyte-string
+                                                (ash status -8)
+                                                (logand status #xff))
+                                               (encode-coding-string
+                                                (or reason "") 'utf-8 t)))
+                                 rexel-test--frames)))))
+                     )
              (with-current-buffer ,buf
                ,@body))
          (dolist (forward rexel--forwards)
@@ -70,7 +103,7 @@ frame's payload is its status."
            (dolist (relay (rexel--forward-relays forward))
              (ignore-errors (delete-process (rexel--relay-client relay)))))
          (dolist (open rexel-test--opened)
-           (ignore-errors (rexel-test--ws-delete (car open))))))))
+           (ignore-errors (rexel-test--delete-forward-ws (car open))))))))
 
 (defun rexel-test--until (pred)
   "Read process output and run timers until PRED holds; fail after 3 seconds."
@@ -108,16 +141,13 @@ Return the entry of `rexel-test--opened' for the connection this opens."
     (pcase-let ((`(,ws ,on-open ,on-message ,_) (car rexel-test--opened)))
       (funcall on-open ws)
       (funcall on-message ws
-               (make-websocket-frame
-                :opcode 'binary :completep t
-                :payload (concat (unibyte-string #x81) (make-string 31 0)))))
+               (concat (unibyte-string #x81) (make-string 31 0))))
     (car rexel-test--opened)))
 
 (defun rexel-test--relay-message (open payload)
   "Hand PAYLOAD to the data connection OPEN as a message of its stream."
   (pcase-let ((`(,ws ,_ ,on-message ,_) open))
-    (funcall on-message ws (make-websocket-frame :opcode 'binary :completep t
-                                                 :payload payload))))
+    (funcall on-message ws payload)))
 
 (defun rexel-test--sent-on (ws)
   "Return the (OPCODE PAYLOAD) of the frames sent on WS, oldest first."
@@ -429,7 +459,7 @@ Return the entry of `rexel-test--opened' for the connection this opens."
   (rexel-test--with-forwards sent buf
     (let* ((conn rexel--conn)
            (rexel--conns (list conn))
-           (ws (rexel-test--ws))
+           (ws (rexel-test--forward-ws))
            (log nil))
       (setf (rexel--conn-ws conn) ws)
       (rexel--forward-open "localhost" (rexel-test--free-port))
@@ -437,11 +467,11 @@ Return the entry of `rexel-test--opened' for the connection this opens."
       (cl-letf (((symbol-function 'accept-process-output)
                  (lambda (&rest _)
                    (if log
-                       (delete-process (websocket-conn ws))
+                       (delete-process (rexel--ws-process ws))
                      (push 'answer log)
                      (rexel-test--respond conn (rexel-test--find "block.close" sent)
                                           '((block_id . "block:tunnel"))))))
-                ((symbol-function 'process-send-string)
+                ((symbol-function 'ghostel-connection-close)
                  (lambda (&rest _) (push 'close-frame log)))
                 ((symbol-function 'message) #'ignore))
         (rexel-disconnect (rexel--conn-host conn)))
@@ -470,6 +500,31 @@ Return the entry of `rexel-test--opened' for the connection this opens."
                      (rexel-test--closed-block sent)))
       (rexel-test--tunnel conn sent "block:again")
       (should (equal "block:again" (rexel--forward-block forward))))))
+
+(eval-and-compile
+  (defmacro rexel-test--reverse (conn sent port &optional listen)
+    "Return a reverse forward to PORT of this machine through CONN.
+CONN becomes the client \"client:me\".  The requests, which collect in
+SENT, are answered so that the server listens on port LISTEN, by default
+on PORT."
+    `(let ((inhibit-message t)
+           (kill-ring nil)
+           (listen ,listen)
+           (forward (progn (setf (rexel--conn-client-id ,conn) "client:me")
+                           (rexel--forward-open "localhost" ,port nil t))))
+       (when listen
+         (rexel-test--respond ,conn
+                              (rexel-test--find "session.new_block" ,sent)
+                              nil
+                              '((code . "conflict")
+                                (message . "address already in use"))))
+       (rexel-test--tunnel ,conn ,sent)
+       (when listen
+         (rexel-test--respond
+          ,conn (rexel-test--find "com.superlogical.tunnel.info" ,sent)
+          `((flavor . "listen") (connections . 0)
+            (address . ,(format "127.0.0.1:%d" listen)))))
+       forward)))
 
 (ert-deftest rexel-test-forwards-move ()
   "A moved tab's forwards get their tunnel blocks in its new session.
@@ -638,7 +693,7 @@ Attached to again meanwhile, the session is not detached from."
                                 (alist-get 'data_ref_id payload))))
       (let* ((open (rexel-test--relay-welcome conn sent))
              (ws (car open)))
-        (should (equal (list 'binary (concat "\x01" (make-string 16 7)))
+        (should (equal (list 2 (concat "\x01" (make-string 16 7)))
                        (car (rexel-test--sent-on ws))))
         (process-send-string client "request")
         (rexel-test--until
@@ -655,7 +710,7 @@ Attached to again meanwhile, the session is not detached from."
         ;; The local connection is gone: its end, and the stream's.
         (rexel-test--until
          (lambda ()
-           (equal '((binary "") (close "\x03\xe8"))
+           (equal '((2 "") (8 "\x03\xe8"))
                   (last (rexel-test--sent-on ws) 2))))
         (funcall (nth 3 open) ws)
         (should-not (rexel--forward-relays forward))))))
@@ -698,7 +753,7 @@ Attached to again meanwhile, the session is not detached from."
       (let ((ws (car (rexel-test--relay-welcome conn sent))))
         (rexel-test--until
          (lambda ()
-           (equal '((binary "one shot") (binary "") (close "\x03\xe8"))
+           (equal '((2 "one shot") (2 "") (8 "\x03\xe8"))
                   (cdr (rexel-test--sent-on ws)))))))))
 
 (ert-deftest rexel-test-relay-failures-close-the-local-connection ()
@@ -850,28 +905,6 @@ its `:closed' is set at its end."
   (mapc #'delete-process (process-get target :accepted))
   (delete-process target))
 
-(defmacro rexel-test--reverse (conn sent port &optional listen)
-  "Return a reverse forward to PORT of this machine through CONN.
-CONN becomes the client \"client:me\".  The requests, which collect in
-SENT, are answered so that the server listens on port LISTEN, by default
-on PORT."
-  `(let ((inhibit-message t)
-         (kill-ring nil)
-         (listen ,listen)
-         (forward (progn (setf (rexel--conn-client-id ,conn) "client:me")
-                         (rexel--forward-open "localhost" ,port nil t))))
-     (when listen
-       (rexel-test--respond ,conn (rexel-test--find "session.new_block" ,sent) nil
-                            '((code . "conflict")
-                              (message . "address already in use"))))
-     (rexel-test--tunnel ,conn ,sent)
-     (when listen
-       (rexel-test--respond
-        ,conn (rexel-test--find "com.superlogical.tunnel.info" ,sent)
-        `((flavor . "listen") (connections . 0)
-          (address . ,(format "127.0.0.1:%d" listen)))))
-     forward))
-
 (defun rexel-test--requested (conn ref &optional client bid)
   "Hand CONN the event of a connection REF that tunnel block BID accepted.
 The event names CLIENT, by default \"client:me\", and BID is by default
@@ -1004,7 +1037,7 @@ The event names CLIENT, by default \"client:me\", and BID is by default
               ;; What the target answers.
               (process-send-string accepted "reply")
               (rexel-test--until
-               (lambda () (equal '((binary "reply")) (cdr (rexel-test--sent-on ws)))))
+               (lambda () (equal '((2 "reply")) (cdr (rexel-test--sent-on ws)))))
               (should (= 1 (length (rexel--forward-relays forward))))
               ;; The end of the server's side reaches the target, which
               ;; closes: the stream's end.
@@ -1012,7 +1045,7 @@ The event names CLIENT, by default \"client:me\", and BID is by default
               (rexel-test--until (lambda () (process-get accepted :closed)))
               (rexel-test--until
                (lambda ()
-                 (equal '((binary "reply") (binary "") (close "\x03\xe8"))
+                 (equal '((2 "reply") (2 "") (8 "\x03\xe8"))
                         (cdr (rexel-test--sent-on ws)))))
               (funcall (nth 3 open) ws)
               (should-not (rexel--forward-relays forward))))
@@ -1062,7 +1095,7 @@ The event names CLIENT, by default \"client:me\", and BID is by default
         (rexel-test--relay-message open "request")
         (rexel-test--until
          (lambda ()
-           (equal '((binary "") (close "\x03\xe8")) (cdr (rexel-test--sent-on ws)))))
+           (equal '((2 "") (8 "\x03\xe8")) (cdr (rexel-test--sent-on ws)))))
         (funcall (nth 3 open) ws)
         (should-not (rexel--forward-relays forward))
         (should (memq forward rexel--forwards)))
@@ -1073,7 +1106,7 @@ The event names CLIENT, by default \"client:me\", and BID is by default
       (let ((ws (car (rexel-test--relay-welcome conn sent))))
         (rexel-test--until
          (lambda ()
-           (equal '((binary "") (close "\x03\xe8")) (cdr (rexel-test--sent-on ws)))))))))
+           (equal '((2 "") (8 "\x03\xe8")) (cdr (rexel-test--sent-on ws)))))))))
 
 (ert-deftest rexel-test-reverse-relay-ignores-events-of-others ()
   "An event naming another client, block or forward opens nothing."
@@ -1572,6 +1605,7 @@ requests and MESSAGES what `message' said, newest first."
             (,messages nil)
             (kill-ring nil))
        (setf (rexel--conn-client-id rexel--conn) "client:me")
+       (ignore ,messages)
        (unwind-protect
            (cl-letf (((symbol-function 'message)
                       (lambda (format &rest args)
@@ -1620,7 +1654,8 @@ requests and MESSAGES what `message' said, newest first."
 
 (ert-deftest rexel-test-agent-forward-command-refusals ()
   "Without an agent's socket, and on this machine's server, nothing is forwarded."
-  (rexel-test--with-agent sent socket _messages
+  (rexel-test--with-agent sent socket messages
+    (ignore messages)
     (dolist (value '(nil "" "/nonexistent/agent"))
       (let ((process-environment
              (cons (if value (concat "SSH_AUTH_SOCK=" value) "SSH_AUTH_SOCK")
@@ -1633,7 +1668,8 @@ requests and MESSAGES what `message' said, newest first."
 
 (ert-deftest rexel-test-agent-forward-takes-another-socket ()
   "Given another socket, the command closes its forward and makes a new one."
-  (rexel-test--with-agent sent socket _messages
+  (rexel-test--with-agent sent socket messages-unused
+    (ignore messages-unused)
     (rexel-forward-ssh-agent socket)
     (rexel-test--tunnel rexel--conn sent)
     (let ((other (make-temp-file "rexel-test-agent")))
@@ -1759,12 +1795,12 @@ answer to its `info', as the session's blocks.  The listen tunnels are
           (rexel-test--until (lambda () (equal "ask" (process-get accepted :got))))
           (process-send-string accepted "keys")
           (rexel-test--until
-           (lambda () (equal '((binary "keys")) (cdr (rexel-test--sent-on ws)))))
+           (lambda () (equal '((2 "keys")) (cdr (rexel-test--sent-on ws)))))
           (rexel-test--relay-message open "")
           (rexel-test--until (lambda () (process-get accepted :closed)))
           (rexel-test--until
            (lambda ()
-             (equal '((binary "keys") (binary "") (close "\x03\xe8"))
+             (equal '((2 "keys") (2 "") (8 "\x03\xe8"))
                     (cdr (rexel-test--sent-on ws)))))
           (funcall (nth 3 open) ws)
           (should-not (rexel--forward-relays forward)))))))
@@ -1782,7 +1818,7 @@ answer to its `info', as the session's blocks.  The listen tunnels are
              (ws (car open)))
         (rexel-test--until
          (lambda ()
-           (equal '((binary "") (close "\x03\xe8"))
+           (equal '((2 "") (8 "\x03\xe8"))
                   (cdr (rexel-test--sent-on ws)))))
         ;; The connection that failed is no process any more.
         (funcall (nth 3 open) ws)

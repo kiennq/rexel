@@ -24,26 +24,88 @@ when none exists."
                           candidates)))
         (or (seq-find #'file-directory-p dirs) (car (last dirs))))))
 
+(defconst rexel-elate-ghostel-repo
+  (or (getenv "REXEL_ELATE_GHOSTEL_REPO")
+      "https://github.com/kiennq/ghostel.git")
+  "Ghostel repository used when ELATE has to download a matching checkout.")
+
+(defconst rexel-elate-ghostel-ref
+  (or (getenv "REXEL_ELATE_GHOSTEL_REF")
+      "main")
+  "Ghostel repository ref used by ELATE for the matching checkout.")
+
+(defvar rexel-elate-ghostel nil
+  "Matching Ghostel checkout used by ELATE.")
+
+(defvar rexel-elate-ghostel-native-dir nil
+  "Directory holding the matching Ghostel native module used by ELATE.")
+
+(declare-function rexel--ws-conn "rexel" (ws))
+(declare-function rexel--ws-process "rexel" (ws))
+(declare-function rexel--stream-native-process "rexel" (stream))
+
+(defun rexel-elate--prepare-ghostel ()
+  "Return a matching Ghostel directory, downloading it for a clean ELATE run.
+An explicit `REXEL_ELATE_GHOSTEL' is a location override and is never replaced."
+  (let* ((xdg-cache (or (getenv "XDG_CACHE_HOME")
+                        (expand-file-name ".cache" rexel-elate-home)))
+         (override (getenv "REXEL_ELATE_GHOSTEL"))
+         (dir (if override
+                  (expand-file-name override rexel-elate-home)
+                (rexel-elate--dir "REXEL_ELATE_GHOSTEL"
+                                  ".emacs.d/lib/ghostel"
+                                  (expand-file-name "ghostel" xdg-cache))))
+         (source (expand-file-name "lisp/ghostel.el" dir)))
+    (if (file-exists-p source)
+        dir
+      (if (file-exists-p dir)
+          (error "GHOSTEL_DIR=%s exists but lacks lisp/ghostel.el; set REXEL_ELATE_GHOSTEL to a matching checkout or use REXEL_ELATE_GHOSTEL_REPO/REXEL_ELATE_GHOSTEL_REF for paired work"
+                 dir)
+        (make-directory (file-name-directory dir) t)
+        (with-temp-buffer
+          (let ((status (call-process
+                         "git" nil t nil "clone" "--depth" "1"
+                         "--branch" rexel-elate-ghostel-ref
+                         rexel-elate-ghostel-repo dir)))
+            (unless (zerop status)
+              (error "Cannot clone matching Ghostel source %s %s: %s"
+                     rexel-elate-ghostel-repo rexel-elate-ghostel-ref
+                     (string-trim (buffer-string))))))
+        (unless (file-exists-p source)
+          (error "Matching Ghostel source lacks lisp/ghostel.el: %s %s"
+                 rexel-elate-ghostel-repo rexel-elate-ghostel-ref))
+        dir))))
+
 (let* ((here (file-name-directory (or load-file-name buffer-file-name)))
        (repo (expand-file-name "../../../" here))
-       (ghostel (rexel-elate--dir "REXEL_ELATE_GHOSTEL"
-                                  ".emacs.d/lib/ghostel" ".cache/ghostel"))
+       (ghostel (rexel-elate--prepare-ghostel))
        (compat (rexel-elate--dir "REXEL_ELATE_COMPAT" ".emacs.d/lib/compat")))
+  (setq rexel-elate-ghostel ghostel)
+  (setq rexel-elate-ghostel-native-dir
+        (if-let* ((override (getenv "REXEL_ELATE_GHOSTEL_NATIVE_DIR")))
+            (expand-file-name override ghostel)
+          (expand-file-name "bin" ghostel)))
   (when (file-directory-p compat)
     (add-to-list 'load-path compat))
-  (add-to-list 'load-path (rexel-elate--dir "REXEL_ELATE_WEBSOCKET"
-                                            ".emacs.d/lib/websocket"
-                                            ".cache/emacs-websocket"))
   (add-to-list 'load-path (expand-file-name "lisp" ghostel))
-  (add-to-list 'load-path (expand-file-name "lisp" repo))
-  (setq ghostel-module-directory ghostel))
+  (add-to-list 'load-path (expand-file-name "lisp" repo)))
 
 (setq load-prefer-newer t
       ring-bell-function 'ignore
       use-short-answers t
       vc-handled-backends nil)
 
+(setq ghostel-module-directory rexel-elate-ghostel-native-dir
+      ghostel-module-auto-install nil)
 (require 'ghostel)
+(ghostel-ensure-module)
+(unless (and (fboundp 'ghostel-open-connection)
+             (fboundp 'ghostel-connection-send)
+             (fboundp 'ghostel-connection-close)
+             (fboundp 'ghostel-open-terminal)
+             (fboundp 'ghostel-terminal-ack)
+             (fboundp 'ghostel-terminal-close))
+  (error "Matching Ghostel native module is missing the generic endpoint APIs"))
 (require 'rexel)
 
 (defvar rexel-elate-sock
@@ -245,6 +307,14 @@ socket.  `tls' is the server's tailnet address in REXEL_ELATE_TAILNET.
     ('tls (cons "tls" (rexel--endpoints
                        (list (or (getenv "REXEL_ELATE_TAILNET")
                                  (error "REXEL_ELATE_TAILNET is not set"))))))))
+
+(defun rexel-elate-use-fed-stream ()
+  "Force this scenario's terminal streams to use an Emacs compatibility socket.
+This is a test-only override for exact peer-close fault injection."
+  (advice-add 'rexel--ghostel-endpoint :override
+              (lambda (endpoint)
+               (list :emacs-stream (rexel--open-socket endpoint)))
+              '((name . rexel-elate-fed-stream))))
 
 (defun rexel-elate-use (&rest kinds)
   "Make the hosts of KINDS the ones rexel knows, and return them."
@@ -468,7 +538,8 @@ That client has no label: the server keeps it a while after it left."
       (while (not done) (accept-process-output nil 0.05)))
     (unwind-protect
         (funcall fn conn)
-      (ignore-errors (websocket-close (rexel--conn-ws conn))))))
+      (ignore-errors
+        (rexel--ws-close (rexel--conn-ws conn) nil nil)))))
 
 (defun rexel-elate-on-server-p (&optional suffix)
   "Return non-nil when the server has the session with SUFFIX."
@@ -559,7 +630,8 @@ defaults to `rexel-elate-block'."
 (defun rexel-elate-other-leave ()
   "Disconnect the client of `rexel-elate-other-take'."
   (when rexel-elate--other
-    (ignore-errors (websocket-close (rexel--conn-ws rexel-elate--other)))
+    (ignore-errors
+      (rexel--ws-close (rexel--conn-ws rexel-elate--other) nil nil))
     (setq rexel-elate--other nil))
   t)
 
@@ -584,6 +656,7 @@ The window shows its own buffer again afterwards."
 
 (defun rexel-elate-cleanup ()
   "Destroy every session a scenario created and stop the relays."
+  (advice-remove 'rexel--ghostel-endpoint 'rexel-elate-fed-stream)
   (ignore-errors
     (rexel-elate--control
      (lambda (conn)
@@ -671,10 +744,17 @@ window shows it."
   "Drop a connection of the block buffer as a dead network would.
 WHICH is `data' for its stream or `control' for its server connection."
   (with-current-buffer (rexel-elate-block)
-    (delete-process
-     (websocket-conn (pcase which
-                       ('data (rexel--stream-ws rexel--stream))
-                       ('control (rexel--conn-ws rexel--conn)))))))
+    (pcase which
+      ('data
+       (let ((process (rexel--stream-native-process rexel--stream)))
+         (unless (processp process)
+           (error "Data stream has no exact Emacs compatibility socket"))
+         (delete-process process)))
+      ('control
+       (let ((process (rexel--ws-process (rexel--conn-ws rexel--conn))))
+         (unless (processp process)
+           (error "Control connection has no exact Emacs compatibility socket"))
+         (delete-process process))))))
 
 (defun rexel-elate-drop-after-connect ()
   "Drop the control connection right after the next `data.connect' is sent.
@@ -684,7 +764,11 @@ Its answer is lost with the connection."
                 (apply request conn name args)
                 (when (equal name "data.connect")
                   (advice-remove 'rexel--request 'rexel-elate-drop)
-                  (delete-process (websocket-conn (rexel--conn-ws conn)))))
+                  (let* ((ws (rexel--conn-ws conn))
+                         (process (rexel--ws-process ws)))
+                    (if (processp process)
+                        (delete-process process)
+                      (rexel--ws-close ws nil nil)))))
               '((name . rexel-elate-drop))))
 
 (defun rexel-elate-spoil-hello ()

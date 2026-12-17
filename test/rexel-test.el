@@ -55,8 +55,9 @@
 (ert-deftest rexel-test-snapshot-in-chunks ()
   (with-temp-buffer
     (let ((stream (concat rexel-test--snapshot "live"))
-          restored live)
-      (setq rexel--data-state 'snapshot rexel--stream (rexel--make-stream))
+          restored result)
+      (setq rexel--data-state 'snapshot
+            rexel--stream (rexel--make-stream :marker "\e_rex1;42;"))
       (cl-letf (((symbol-function 'ghostel--restore-snapshot)
                  (lambda (_term s) (setq restored s)))
                 ((symbol-function 'ghostel--apply-palette) #'ignore)
@@ -64,12 +65,14 @@
                 ((symbol-function 'ghostel--set-size-with-cell-dims) #'ignore)
                 ((symbol-function 'ghostel--invalidate) #'ignore)
                 ((symbol-function 'rexel--sync-size) #'ignore)
-                ((symbol-function 'rexel--on-live-bytes)
-                 (lambda (b) (setq live b))))
+                ((symbol-function 'rexel--sync-theme) #'ignore)
+                ((symbol-function 'rexel--fetch-status) #'ignore))
         (dolist (range '((0 . 5) (5 . 50) (50 . 320) (320 . 335) (335 . nil)))
-          (rexel--on-snapshot-bytes (substring stream (car range) (cdr range))))
+          (setq result
+                (rexel--on-snapshot-bytes
+                 (substring stream (car range) (cdr range)))))
         (should (equal rexel-test--snapshot restored))
-        (should (equal "live" live))
+        (should (equal (cons "\e_rex1;42;" "live") result))
         (should (eq 'live rexel--data-state))))))
 
 (ert-deftest rexel-test-snapshot-rejects-other-streams ()
@@ -98,66 +101,13 @@
       (rexel--on-snapshot-bytes rexel-test--snapshot))
     (should (eq 'closed rexel--data-state))))
 
-(defconst rexel-test--marker "\e_rex1;42;")
-
-(ert-deftest rexel-test-split-stream-plain ()
-  (should (equal '(("hello") . "")
-                 (rexel--split-stream "hello" rexel-test--marker))))
-
-(ert-deftest rexel-test-split-stream-message ()
-  (should (equal '(("a" (message . "{\"type\":\"resize\"}") "b") . "")
-                 (rexel--split-stream
-                  (concat "a" rexel-test--marker "{\"type\":\"resize\"}\e\\b")
-                  rexel-test--marker))))
-
-(ert-deftest rexel-test-split-stream-wrong-nonce-passes-through ()
-  (should (equal '(("\e_rex1;7;{}\e\\") . "")
-                 (rexel--split-stream "\e_rex1;7;{}\e\\" rexel-test--marker))))
-
-(ert-deftest rexel-test-split-stream-holds-partial-marker ()
-  (should (equal '(("out") . "\e_re")
-                 (rexel--split-stream "out\e_re" rexel-test--marker)))
-  (should (equal '(("out") . "\e")
-                 (rexel--split-stream "out\e" rexel-test--marker)))
-  ;; A kitty APC is not a prefix of the marker beyond ESC _.
-  (should (equal '(("\e_Gf=100") . "")
-                 (rexel--split-stream "\e_Gf=100" rexel-test--marker))))
-
-(ert-deftest rexel-test-split-stream-holds-unterminated-message ()
-  (pcase-let ((`(,items . ,pending)
-               (rexel--split-stream (concat "x" rexel-test--marker "{\"ty")
-                                    rexel-test--marker)))
-    (should (equal '("x") items))
-    (should (equal (concat rexel-test--marker "{\"ty") pending))
-    ;; Completing it on the next chunk yields the message.
-    (should (equal '((message . "{\"type\":\"theme\"}") "y")
-                   (car (rexel--split-stream (concat pending "pe\":\"theme\"}\e\\y")
-                                             rexel-test--marker))))))
-
-(ert-deftest rexel-test-split-stream-passes-overlong-message ()
-  (let ((data (concat rexel-test--marker (make-string rexel--max-message-bytes ?j))))
-    (should (equal (cons (list data) "")
-                   (rexel--split-stream data rexel-test--marker)))
-    ;; At the limit it is still held back.
-    (setq data (substring data 0 rexel--max-message-bytes))
-    (should (equal (cons nil data)
-                   (rexel--split-stream data rexel-test--marker)))))
-
-(ert-deftest rexel-test-old-stream-is-ignored ()
-  (with-temp-buffer
-    (let ((stream (rexel--make-stream)))
-      (setq rexel--data-state 'snapshot rexel--stream stream)
-      (rexel--on-data (current-buffer) (rexel--make-stream) "not a snapshot at all")
-      (rexel--on-data-close (current-buffer) (rexel--make-stream))
-      (should (eq 'snapshot rexel--data-state))
-      (should (eq stream rexel--stream)))))
-
 (ert-deftest rexel-test-welcome-reads-nonce ()
   (with-temp-buffer
     (setq rexel--data-state 'welcome rexel--stream (rexel--make-stream))
-    (rexel--on-welcome (concat (unibyte-string #x81) (make-string 16 ?t)
-                               (unibyte-string 0 0 0 1 0 0 0)
-                               (unibyte-string 2 1 0 0 0 0 0 0)))
+    (rexel--native-on-welcome
+     (concat (unibyte-string #x81) (make-string 16 ?t)
+             (unibyte-string 0 0 0 1 0 0 0)
+             (unibyte-string 2 1 0 0 0 0 0 0)))
     (should (eq rexel--data-state 'snapshot))
     (should (equal "\e_rex1;258;" (rexel--stream-marker rexel--stream)))))
 
@@ -166,58 +116,143 @@
   (concat (unibyte-string #x81) token (unibyte-string 0 0 0 1 0 0 0)
           (unibyte-string 2 1 0 0 0 0 0 0)))
 
-(ert-deftest rexel-test-dropped-stream-resumes ()
-  (rexel-test--with-fake-conn _sent
-    (let ((ws (list 'fake)) hello)
-      (cl-letf (((symbol-function 'rexel--ws-open)
-                 (lambda (_endpoint _path _protocol on-open &rest _)
-                   (funcall on-open ws) ws))
-                ((symbol-function 'websocket-send)
-                 (lambda (_ws frame) (setq hello (websocket-frame-payload frame))))
-                ((symbol-function 'rexel--on-live-bytes) #'ignore))
-        (setq rexel--data-state 'welcome rexel--stream (rexel--make-stream))
-        (let ((s rexel--stream))
-          (rexel--on-welcome (rexel-test--welcome (make-string 16 ?t)))
-          (setq rexel--data-state 'live)
-          (rexel--on-data (current-buffer) s (make-string 300 ?x))
-          (rexel--on-data-close (current-buffer) s)
-          (should (eq rexel--data-state 'welcome))
-          (should (equal hello (concat (unibyte-string 2) (make-string 16 ?t)
-                                       (unibyte-string 44 1 0 0 0 0 0 0))))
-          (rexel--on-data (current-buffer) s (rexel-test--welcome (make-string 16 ?u)))
-          (should (eq rexel--data-state 'live))
-          (should (equal (make-string 16 ?u) (rexel--stream-token s)))
-          (should (= 300 (rexel--stream-received s)))
-          ;; A connection that drops before its WELCOME ends the stream.
-          (rexel--on-data-close (current-buffer) s)
-          (rexel--on-data-close (current-buffer) s)
-          (should (eq rexel--data-state 'closed)))))))
+(ert-deftest rexel-test-native-close-resumes-and-credits ()
+  "A native close credits verified committed bytes and resumes once."
+  (let ((rexel--conn (rexel--make-conn
+                      :endpoint "http://127.0.0.1:7297")))
+    (with-temp-buffer
+      (setq rexel--data-state 'live
+            rexel--stream (rexel--make-stream :token (make-string 16 ?t)
+                                              :received 681))
+      (let ((native-args nil))
+        (cl-letf (((symbol-function 'ghostel-ensure-module) #'ignore)
+                  ((symbol-function 'ghostel-open-terminal)
+                   (lambda (&rest args)
+                     (setq native-args args)
+                     123))
+                  ((symbol-function 'rexel--send-resume) #'ignore)
+                  ((symbol-function 'ghostel-terminal-close) #'ignore))
+          (rexel--open-stream "hello")
+          (let ((close (plist-get native-args :on-close)))
+            (funcall close 123 681 "boom")
+            (should (= 1362 (rexel--stream-received rexel--stream)))
+            (should (eq 'live (rexel--stream-resume rexel--stream)))
+            (funcall close 123 99 nil)
+            (should (= 1362 (rexel--stream-received rexel--stream)))))))))
+
+(ert-deftest rexel-test-terminal-callback-ack-preserves-marker-and-tail ()
+  "Rexel explicitly acknowledges terminal callbacks with marker and tail."
+  (let* ((token (cons nil nil))
+         (stream (rexel--make-stream))
+         ack)
+    (with-temp-buffer
+      (setq rexel--stream stream)
+      (setf (rexel--stream-native-token stream) token)
+      (cl-letf (((symbol-function 'ghostel-terminal-ack)
+                 (lambda (term mode &optional tail)
+                   (setq ack (list term mode tail)))))
+        (let ((callback
+               (rexel--stream-callback
+                (current-buffer) stream token
+                (lambda (_payload)
+                  (cons "\e_rex1;258;" "tail")) 'message)))
+          (funcall callback 123 "payload"))
+        (should (equal '(123 "\e_rex1;258;" "tail") ack))))))
+
+(ert-deftest rexel-test-terminal-callback-ack-nil-and-control ()
+  "Ordinary message and control callbacks ACK with nil, never t."
+  (let* ((token (cons nil nil))
+         (stream (rexel--make-stream))
+         (acks nil))
+    (with-temp-buffer
+      (setq rexel--stream stream
+            rexel--data-state 'live)
+      (setf (rexel--stream-native-token stream) token)
+      (cl-letf (((symbol-function 'ghostel-terminal-ack)
+                 (lambda (term mode &optional tail)
+                   (push (list term mode tail) acks))))
+        (let ((message
+               (rexel--stream-callback
+                (current-buffer) stream token
+                (lambda (_payload) nil) 'message))
+              (control
+               (rexel--stream-callback
+                (current-buffer) stream token
+                (lambda (_body) "ignored") 'control)))
+          (funcall message 123 "payload")
+          (funcall control 123 "resize"))
+        (should (equal '((123 nil nil) (123 nil nil))
+                       (nreverse acks))))))
+  ;; A callback whose token or stream became stale is not acknowledged.
+  (let* ((live-token (cons nil nil))
+         (stale-token (cons nil nil))
+         (stream (rexel--make-stream))
+         (acks nil))
+    (with-temp-buffer
+      (setq rexel--stream stream rexel--data-state 'closed)
+      (setf (rexel--stream-native-token stream) live-token)
+      (cl-letf (((symbol-function 'ghostel-terminal-ack)
+                 (lambda (&rest args) (push args acks))))
+        (funcall
+         (rexel--stream-callback
+          (current-buffer) stream stale-token
+          (lambda (_payload) "\e_rex1;1;") 'message)
+         123 "payload"))
+      (should-not acks))))
+
+(ert-deftest rexel-test-terminal-explicit-close-suppresses-callback ()
+  "Rexel explicit terminal close uses Ghostel and clears the stream handle."
+  (let* ((stream (rexel--make-stream :native 123))
+         (closed nil))
+    (with-temp-buffer
+      (setq rexel--stream stream)
+      (cl-letf (((symbol-function 'ghostel-terminal-close)
+                 (lambda (term) (setq closed term))))
+        (rexel--close-stream)
+        (should (= 123 closed))
+        (should-not rexel--stream)))))
+
+(ert-deftest rexel-test-terminal-open-preserves-base-path ()
+  "Terminal opens send the reverse-proxy base as the WebSocket path."
+  (let ((rexel--conn (rexel--make-conn
+                      :endpoint "https://studio.ts.net/rex"))
+        path)
+    (with-temp-buffer
+      (setq rexel--stream (rexel--make-stream)
+            rexel--data-state 'welcome)
+      (cl-letf (((symbol-function 'rexel--ensure-native-module) #'ignore)
+                ((symbol-function 'rexel--ghostel-endpoint)
+                 (lambda (_endpoint) '(:tcp "127.0.0.1" 7297)))
+                ((symbol-function 'ghostel-open-terminal)
+                 (lambda (&rest args)
+                   (setq path (plist-get args :path))
+                   123)))
+        (rexel--open-stream "hello"))
+      (should (equal "/rex/api/data" path)))))
 
 (ert-deftest rexel-test-welcome-reject ()
   "A refused RESUME has the block streamed afresh, a repeated refused HELLO not."
-  (rexel-test--with-fake-conn _sent
-    (let ((conn rexel--conn)
-          (buf (current-buffer))
-          refreshed)
-      (cl-letf (((symbol-function 'rexel--schedule-view-refresh)
-                 (lambda (_conn sid) (push sid refreshed)))
-                ((symbol-function 'websocket-send) #'ignore))
-        (dolist (resume '(nil live))
-          (let* ((ws (rexel-test--ws))
-                 (stream (rexel--make-stream :ws ws :resume resume)))
-            (setf (websocket-on-close ws)
-                  (lambda (_ws) (rexel--on-data-close buf stream)))
-            (puthash "b" buf (rexel--conn-blocks conn))
-            (setq rexel--data-state 'welcome
-                  rexel--stream stream
-                  rexel--hello-refused t)
-            (rexel--on-welcome (unibyte-string #x82 3))
-            (should (eq rexel--data-state 'closed))
-            (should-not rexel--stream)
-            (should-not (process-live-p (websocket-conn ws)))
-            (should (equal (and resume '("s")) refreshed))
-            (should (eq (null resume)
-                        (eq buf (gethash "b" (rexel--conn-blocks conn)))))))))))
+  (let ((rexel--conn (rexel--make-conn
+                      :endpoints (list "none") :client-id t))
+        refreshed)
+    (with-temp-buffer
+      (let ((buf (current-buffer)))
+        (setq rexel--session-id "s" rexel--block-id "b")
+        (cl-letf (((symbol-function 'rexel--schedule-view-refresh)
+                   (lambda (_conn sid) (push sid refreshed)))
+                  ((symbol-function 'rexel--send) #'ignore))
+          (dolist (resume '(nil live))
+            (let ((stream (rexel--make-stream :resume resume)))
+              (puthash "b" buf (rexel--conn-blocks rexel--conn))
+              (setq rexel--data-state 'welcome
+                    rexel--stream stream
+                    rexel--hello-refused t)
+              (rexel--native-on-welcome (unibyte-string #x82 3))
+              (should (eq rexel--data-state 'closed))
+              (should-not rexel--stream)
+              (should (equal (and resume '("s")) refreshed))
+              (should (eq (null resume)
+                          (eq buf (gethash "b" (rexel--conn-blocks rexel--conn))))))))))))
 
 (ert-deftest rexel-test-control-welcome-checks-revision ()
   (pcase-dolist (`(,protocol ,revision ,ok)
@@ -229,7 +264,7 @@
           (ready nil)
           (closed nil))
       (push (lambda (_conn) (setq ready t)) (rexel--conn-on-ready conn))
-      (cl-letf (((symbol-function 'websocket-close)
+      (cl-letf (((symbol-function 'rexel--ws-close)
                  (lambda (_ws) (setq closed t)))
                 ((symbol-function 'rexel--declare-actions) #'ignore))
         (rexel--on-control-message
@@ -270,33 +305,26 @@
                          (rexel--hosts))))
       (delete-file local))))
 
-(ert-deftest rexel-test-hosts-tcp-listener ()
-  "Without Unix sockets, this machine's server is at its TCP listener."
-  (let ((rexel-hosts nil)
-        (listeners [((endpoint . "npipe:////./pipe/rex-S-1")
-                     (transport . "named_pipe") (primary . t))
-                    ((endpoint . "http://127.0.0.1:0")
-                     (addresses . ["127.0.0.1:7297"]) (transport . "tcp"))]))
+(ert-deftest rexel-test-hosts-prefers-named-pipe-listener ()
+  "Without Unix sockets, this machine's server prefers its named pipe."
+  (let ((rexel-hosts nil))
     (cl-letf (((symbol-function 'rexel--unix-sockets-p) #'ignore)
               ((symbol-function 'rexel--rex-json)
-               (lambda (&rest args)
-                 (if (equal (car args) "server")
-                     `((endpoint . "npipe:////./pipe/rex-S-1")
-                       (listeners . ,listeners))
-                   '((hosts . []))))))
-      (should (equal '((nil "http://127.0.0.1:7297")) (rexel--hosts)))
-      ;; With Unix sockets only the socket counts.
-      (cl-letf (((symbol-function 'rexel--unix-sockets-p) (lambda () t))
-                ((symbol-function 'rexel--socket-live-p) #'ignore))
-        (should-not (rexel--hosts)))
-      (setq listeners (seq-take listeners 1))
-      (should-not (rexel--hosts)))))
+               (lambda (&rest _args)
+                 '((endpoint . "npipe:////./pipe/rex-S-1")
+                   (listeners . [((endpoint . "npipe:////./pipe/rex-S-1")
+                                  (transport . "named_pipe") (primary . t))])))))
+      (should (equal "npipe:////./pipe/rex-S-1"
+                     (rexel--local-endpoint))))))
 
 (ert-deftest rexel-test-normalize-endpoint ()
   (pcase-dolist (`(,address ,endpoint)
                  '(("unix:///tmp/a%20b.sock" "/tmp/a b.sock")
                    ("UNIX:///tmp/rex.sock" "/tmp/rex.sock")
-                   ("/tmp/rex.sock" "/tmp/rex.sock")
+                   ("npipe:////./pipe/rex-S-1" "npipe:////./pipe/rex-S-1")
+                   ("npipe:////./pipe/ghostel-smoke-test"
+                    "npipe:////./pipe/ghostel-smoke-test")
+                   ("\\\\.\\pipe\\rex-S-1" "\\\\.\\pipe\\rex-S-1")
                    ("studio.ts.net" "https://studio.ts.net")
                    ("studio.ts.net/" "https://studio.ts.net")
                    ("10.0.0.2:7297" "https://10.0.0.2:7297")
@@ -351,6 +379,67 @@
                    (("studio.ts.net" "https://studio.ts.net:7297" "studio.ts.net/")
                     "https://studio.ts.net" "https://studio.ts.net:7297")))
     (should (equal endpoints (rexel--endpoints addresses)))))
+
+(ert-deftest rexel-test-named-pipe-endpoint-mapping ()
+  "Rex npipe status URLs and Windows pipe paths map to the named-pipe endpoint."
+  (pcase-dolist (`(,endpoint . ,name)
+                 '(("npipe:////./pipe/rex-S-1" . "\\\\.\\pipe\\rex-S-1")
+                   ("npipe:////./pipe/rex-S-1-12-1-custom"
+                    . "\\\\.\\pipe\\rex-S-1-12-1-custom")
+                   ("npipe:////./pipe/ghostel-smoke-test"
+                    . "\\\\.\\pipe\\ghostel-smoke-test")))
+    (should (rexel--named-pipe-endpoint-p endpoint))
+    (should (equal name (rexel--named-pipe-name endpoint))))
+  (should (rexel--named-pipe-endpoint-p "\\\\.\\pipe\\rex-S-1"))
+  (should (equal "\\\\.\\pipe\\rex-S-1"
+                 (rexel--named-pipe-name "\\\\.\\pipe\\rex-S-1")))
+  (should (equal '(:named-pipe "\\\\.\\pipe\\rex-S-1")
+                 (rexel--ghostel-endpoint
+                  "npipe:////./pipe/rex-S-1"))))
+
+(ert-deftest rexel-test-plain-network-endpoint-mapping ()
+  "Plain HTTP endpoints use Zig TCP and preserve an Emacs fallback host."
+  (should (equal '(:tcp "127.0.0.1" 7297)
+                 (rexel--ghostel-endpoint "http://127.0.0.1:7297")))
+  (should (equal "studio.ts.net:8443"
+                 (rexel--ws-network-host "https://studio.ts.net:8443")))
+  (cl-letf (((symbol-function 'rexel--open-socket)
+             (lambda (_endpoint) 'fallback-process)))
+    (should (equal '(:emacs-stream fallback-process)
+                   (rexel--ghostel-endpoint "https://studio.ts.net")))))
+
+(ert-deftest rexel-test-generic-connection-close-status ()
+  "Peer close status and explicit close status use the generic API."
+  (let* ((ws (rexel--make-ws :ready-state 'open))
+         (args nil))
+    (cl-letf (((symbol-function 'rexel--ensure-native-module) #'ignore)
+              ((symbol-function 'rexel--ghostel-endpoint)
+               (lambda (_endpoint) '(:tcp "127.0.0.1" 7297)))
+              ((symbol-function 'ghostel-open-connection)
+               (lambda (&rest open-args)
+                 (setq args open-args)
+                 7001))
+              ((symbol-function 'ghostel-connection-close)
+               (lambda (&rest close-args) (setq args close-args))))
+      (setq ws (rexel--ws-open "http://127.0.0.1:7297"
+                               "/api/control" "rex.control.v1"
+                               #'ignore #'ignore #'ignore))
+      (should (= 7001 (rexel--ws-conn ws)))
+      (let ((on-close (plist-get args :on-close)))
+        (funcall on-close 7001 403 "Forbidden"))
+      (should (= 403 (rexel--ws-close-status ws)))
+      (should (eq 'closed (rexel--ws-ready-state ws))))
+    (cl-letf (((symbol-function 'ghostel-connection-close)
+               (lambda (&rest close-args) (setq args close-args))))
+      (setq ws (rexel--make-ws :conn 7002 :ready-state 'open
+                               :on-close #'ignore))
+      (rexel--ws-close ws 1000 "")
+      (should (equal '(7002 1000 "") args))
+      (should (eq 'closed (rexel--ws-ready-state ws)))
+      (setq ws (rexel--make-ws :conn 7002 :ready-state 'open
+                               :on-close #'ignore))
+      (rexel--ws-close ws nil nil)
+      (should (equal '(7002 nil nil) args)))))
 
 (defmacro rexel-test--with-dials (dialled &rest body)
   "Run BODY with `rexel--ws-open' stubbed to collect in DIALLED.
@@ -425,7 +514,7 @@ signals.  `rexel--on-control-close' sets the variable `closed'."
   (let ((conn (rexel--make-conn :endpoints (list "a" "b")))
         dialled closed)
     (rexel-test--with-dials dialled
-      (cl-letf (((symbol-function 'websocket-close)
+      (cl-letf (((symbol-function 'rexel--ws-close)
                  (lambda (_ws) (rexel-test--dial-event (car dialled) 'close))))
         (rexel--dial conn)
         (rexel--on-control-message
@@ -450,7 +539,13 @@ signals.  `rexel--on-control-close' sets the variable `closed'."
   (should (equal "wss://studio.ts.net/api/data"
                  (rexel--ws-url "https://studio.ts.net" "/api/data")))
   (should (equal "ws://10.0.0.2:7297/api/data"
-                 (rexel--ws-url "http://10.0.0.2:7297" "/api/data"))))
+                 (rexel--ws-url "http://10.0.0.2:7297" "/api/data")))
+  (should (equal "/rex/api/control"
+                 (rexel--ws-path
+                  (rexel--ws-url "https://example.test/rex" "/api/control"))))
+  (should (equal "/rex/api/data"
+                 (rexel--ws-path
+                  (rexel--ws-url "https://studio.ts.net/rex" "/api/data")))))
 
 (ert-deftest rexel-test-shell-starts-in-default-directory ()
   (let ((local (rexel--make-conn :endpoints (list "none")))
@@ -507,19 +602,20 @@ signals.  `rexel--on-control-close' sets the variable `closed'."
           (should (equal "*rex:play:1*" (buffer-name buf))))
       (kill-buffer buf))))
 
-(defmacro rexel-test--with-fake-conn (sent &rest body)
-  "Run BODY with a fake connection whose sent objects collect in SENT."
-  (declare (indent 1))
-  `(let ((rexel--conn (rexel--make-conn
-                       :endpoints (list "none") :client-id t
-                       :ws (websocket-inner-create :conn nil :url "u"
-                                                   :ready-state 'closed)))
-         (,sent nil))
-     (cl-letf (((symbol-function 'rexel--send)
-                (lambda (_conn object) (push object ,sent))))
-       (with-temp-buffer
-         (setq rexel--session-id "s" rexel--block-id "b")
-         ,@body))))
+(eval-and-compile
+  (defmacro rexel-test--with-fake-conn (sent &rest body)
+    "Run BODY with a fake connection whose sent objects collect in SENT."
+    (declare (indent 1))
+    `(let ((rexel--conn (rexel--make-conn
+                         :endpoints (list "none") :client-id t
+                         :ws (rexel--make-ws :conn nil :address "u"
+                                                     :ready-state 'open)))
+           (,sent nil))
+       (cl-letf (((symbol-function 'rexel--send)
+                  (lambda (_conn object) (push object ,sent))))
+         (with-temp-buffer
+           (setq rexel--session-id "s" rexel--block-id "b")
+           ,@body)))))
 
 (defun rexel-test--fit (size)
   "Return a stand-in for `ghostel-fit-window' asking for SIZE, a (COLS . ROWS).
@@ -837,7 +933,7 @@ A server elsewhere is not asked."
   (rexel-test--with-fake-conn sent
     (let ((conn rexel--conn)
           (other (rexel--make-conn :endpoints (list "other") :client-id t
-                                   :ws (websocket-inner-create :conn nil :url "o"
+                                   :ws (rexel--make-ws :conn nil :address "o"
                                                                :ready-state 'closed))))
       (rexel-test--with-attached-block conn
         (setf (alist-get "s" (rexel--conn-sessions other) nil nil #'equal) "work")
@@ -857,7 +953,7 @@ A server elsewhere is not asked."
           (hello-refused (lambda ()
                            (setq rexel--data-state 'welcome
                                  rexel--stream (rexel--make-stream))
-                           (rexel--on-welcome (unibyte-string #x82 1)))))
+                           (rexel--native-on-welcome (unibyte-string #x82 1)))))
       (rexel-test--with-attached-block conn
         (cl-letf (((symbol-function 'rexel--schedule-view-refresh)
                    (lambda (&rest _) (cl-incf refreshed)))
@@ -872,7 +968,7 @@ A server elsewhere is not asked."
           ;; A stream that got through earns the retry back.
           (setq rexel--data-state 'welcome
                 rexel--stream (rexel--make-stream))
-          (rexel--on-welcome (rexel-test--welcome (make-string 16 ?t)))
+          (rexel--native-on-welcome (rexel-test--welcome (make-string 16 ?t)))
           (funcall hello-refused)
           (should (= 2 refreshed)))))))
 
@@ -1593,7 +1689,7 @@ of the buffer it was asked from, even when the connection opens later."
           rexel--stream (rexel--make-stream :resume 'live))
     (set-window-buffer (selected-window) (current-buffer))
     (cl-letf (((symbol-function 'ghostel-fit-window) (rexel-test--fit '(100 . 30))))
-      (rexel--on-welcome (rexel-test--welcome (make-string 16 ?t))))
+      (rexel--native-on-welcome (rexel-test--welcome (make-string 16 ?t))))
     (should (eq 'live rexel--data-state))
     (should (equal "session.own_block" (alist-get 'method (car sent))))
     (rexel-test--respond rexel--conn (car sent))
@@ -1625,7 +1721,7 @@ of the buffer it was asked from, even when the connection opens later."
     (should-not sent)))
 
 (ert-deftest rexel-test-theme-send-error-does-not-signal ()
-  (rexel-test--with-fake-conn _sent
+  (rexel-test--with-fake-conn sent
     (setq rexel--data-state 'live)
     (cl-letf (((symbol-function 'rexel--send) (lambda (&rest _) (error "Boom"))))
       (rexel--sync-theme))
@@ -1649,7 +1745,7 @@ of the buffer it was asked from, even when the connection opens later."
 (ert-deftest rexel-test-status-removed ()
   "The records the server removed go, and no others.
 Those removed by the terminal's output are left to ghostel."
-  (rexel-test--with-fake-conn _sent
+  (rexel-test--with-fake-conn sent
     (puthash "b" (current-buffer) (rexel--conn-blocks rexel--conn))
     (cl-flet ((removed (reason &rest ids)
                 (rexel--on-block-event
@@ -1730,7 +1826,7 @@ Reports notify."
     (ghostel--osc-program-status "working" nil nil nil nil nil nil)
     (setq rexel--data-state 'welcome
           rexel--stream (rexel--make-stream :resume 'live))
-    (rexel--on-welcome (rexel-test--welcome (make-string 16 ?t)))
+    (rexel--native-on-welcome (rexel-test--welcome (make-string 16 ?t)))
     (rexel-test--respond
      rexel--conn (rexel-test--find "com.superlogical.terminal.program_status" sent)
      '((records . [])))
@@ -1784,13 +1880,13 @@ A record left by a program that ended does not count as a report."
 (ert-deftest rexel-test-status-fetched-after-snapshot ()
   "Restoring a snapshot fetches the block's program status."
   (rexel-test--with-fake-conn sent
-    (setq ghostel--term 'fake
+    (setq rexel--data-state 'snapshot
+          ghostel--term 'fake
           rexel--stream (rexel--make-stream :marker "\e_rex1;1;"))
-    (setf (rexel--stream-snapshot rexel--stream) (list "snapshot"))
     (cl-letf (((symbol-function 'ghostel-restore-snapshot) #'ignore)
               ((symbol-function 'rexel--sync-theme) #'ignore)
               ((symbol-function 'rexel--sync-size) #'ignore))
-      (rexel--restore-snapshot))
+      (rexel--on-snapshot-bytes rexel-test--snapshot))
     (should (eq 'live rexel--data-state))
     (should (rexel-test--find "com.superlogical.terminal.program_status" sent))))
 
@@ -2015,122 +2111,120 @@ A record left by a program that ended does not count as a report."
           (rexel--size-tag-take `(mouse-1 (,window mode-line (0 . 0) 0))))
         (should (equal "session.own_block" (alist-get 'method (car sent))))))))
 
-(ert-deftest rexel-test-ws-filter-buffers-whole-frames ()
-  (let* ((ws (websocket-inner-create :conn nil :url "u" :ready-state 'open))
-         (proc (make-pipe-process :name "rexel-test" :noquery t))
-         ;; Binary frame with a 16-bit length of 300.
-         (frame (concat (unibyte-string #x82 126 1 44) (make-string 300 ?x)))
-         calls)
-    (unwind-protect
-        (cl-letf (((symbol-function 'websocket-outer-filter)
-                   (lambda (ws out)
-                     (push out calls)
-                     ;; Like websocket.el: keep input until the frame is whole.
-                     (let ((text (concat (websocket-inflight-input ws) out)))
-                       (setf (websocket-inflight-input ws)
-                             (and (< (length text) (length frame)) text))))))
-          (process-put proc :websocket ws)
-          (dolist (range '((0 . 10) (10 . 100) (100 . 303) (303 . nil)))
-            (rexel--ws-filter proc (substring frame (car range) (cdr range))))
-          (should (equal (list (substring frame 10) (substring frame 0 10))
-                         calls))
-          (should-not (websocket-inflight-input ws))
-          (should (<= (- (float-time) 5) (process-get proc :last-read))))
-      (delete-process proc))))
-
-(ert-deftest rexel-test-ws-filter-drops-ping-behind-closing-message ()
-  (let ((ws (rexel-test--ws))
-        (messages 0))
-    (setf (websocket-on-message ws)
-          (lambda (ws _frame)
-            (cl-incf messages)
-            (delete-process (websocket-conn ws))))
-    (unwind-protect
-        (progn
-          ;; A binary frame, then a ping.
-          (rexel--ws-filter (websocket-conn ws)
-                            (unibyte-string #x82 1 ?m #x89 1 ?p))
-          (should (= 1 messages)))
-      (rexel-test--ws-delete ws))))
-
-(defun rexel-test--ws (&optional state silence)
-  "Return a WebSocket in STATE, by default `open', on a pipe process.
-The process was last read from SILENCE seconds ago, by default now."
+(defun rexel-test--ws (&optional state)
+  "Return a generic WebSocket fixture in STATE, by default `open'."
   (let* ((process (make-pipe-process :name "rexel-test" :noquery t))
-         (ws (websocket-inner-create :conn process :url "u"
-                                     :on-close #'ignore
-                                     :ready-state (or state 'open))))
-    (process-put process :websocket ws)
-    (process-put process :last-read (- (float-time) (or silence 0)))
+         (ws (rexel--make-ws :conn 7001 :process process :address "u"
+                             :on-close #'ignore
+                             :ready-state (or state 'open))))
     ws))
 
 (defun rexel-test--ws-delete (ws)
-  "Delete the process of WS and its pending probe."
-  (let ((process (websocket-conn ws)))
-    (when (process-get process :probe)
-      (cancel-timer (process-get process :probe)))
-    (delete-process process)))
+  "Delete the fallback process of WS."
+  (let ((process (rexel--ws-process ws)))
+    (when (process-live-p process)
+      (delete-process process))))
 
-(ert-deftest rexel-test-keepalive-probes-silent-connections ()
-  (let* ((silent (rexel-test--ws 'open 100))
-         (recent (rexel-test--ws 'open))
-         (opening (rexel-test--ws 'connecting 100))
-         (all (list silent recent opening))
-         (rexel--keepalive-timer nil)
-         pinged)
-    (unwind-protect
-        (cl-letf (((symbol-function 'websocket-send)
-                   (lambda (ws frame)
-                     (push (list ws (websocket-frame-opcode frame)
-                                 (websocket-frame-payload frame))
-                           pinged))))
-          (rexel--keepalive)
-          (should (= 1 (length pinged)))
-          (should (eq silent (caar pinged)))
-          ;; The server closes on a ping without payload.
-          (should (equal '(ping "rexel") (cdar pinged)))
-          (should (process-get (websocket-conn silent) :probe))
-          (should-not (process-get (websocket-conn opening) :probe))
-          (should (memq rexel--keepalive-timer timer-list))
-          ;; With no connection left the timer stops.
-          (mapc #'rexel-test--ws-delete all)
-          (rexel--keepalive)
-          (should-not rexel--keepalive-timer))
-      (mapc #'rexel-test--ws-delete all)
-      (when rexel--keepalive-timer
-        (cancel-timer rexel--keepalive-timer)))))
+(ert-deftest rexel-test-generic-ws-close-is-state-based ()
+  "Generic close and peer close are tracked by state, not a raw process."
+  (let ((ws (rexel-test--ws 'open))
+        closed)
+    (setf (rexel--ws-on-close ws)
+          (lambda (connection)
+            (setq closed (rexel--ws-close-status connection))))
+    (cl-letf (((symbol-function 'ghostel-connection-close)
+               (lambda (_conn _status _reason) nil)))
+      (rexel--ws-close ws 1005 ""))
+    (should (= 1005 closed))
+    (should (eq 'closed (rexel--ws-ready-state ws)))
+    (rexel-test--ws-delete ws)))
 
-(ert-deftest rexel-test-probe-closes-unanswered-connection ()
-  (let* ((ws (rexel-test--ws 'open 1))
-         (process (websocket-conn ws))
-         (pings 0))
+(ert-deftest rexel-test-generic-send-queue-full-is-visible ()
+  "A bounded Ghostel send queue full is not reported as a successful send."
+  (let ((ws (rexel--make-ws :conn 7001 :ready-state 'open)))
+    (cl-letf (((symbol-function 'ghostel-connection-send)
+               (lambda (_conn _opcode _payload) nil)))
+      (should-not (rexel--ws-send-binary ws "bytes"))
+      (should-not (rexel--ws-last-write ws)))))
+
+(ert-deftest rexel-test-control-send-queue-full-signals ()
+  "A full control send queue does not silently drop a Rex request."
+  (let* ((ws (rexel--make-ws :conn 7001 :ready-state 'open))
+         (conn (rexel--make-conn :ws ws)))
+    (cl-letf (((symbol-function 'ghostel-connection-send)
+               (lambda (_conn _opcode _payload) nil)))
+      (should-error (rexel--send conn '((type . "request")))
+                    :type 'error))))
+
+(ert-deftest rexel-test-disconnect-aborts-connecting-and-written-ws ()
+  "Disconnect aborts connections that cannot flush a close frame."
+  (dolist (state '(connecting open))
+    (let* ((ws (rexel--make-ws :conn 7001 :ready-state state))
+           (conn (rexel--make-conn :ws ws))
+           (closed nil))
+      (setf (rexel--ws-on-close ws) #'ignore)
+      (when (eq state 'open)
+        (let ((rexel--writes
+               (list (rexel--make-write :process 7001 :size 1))))
+          (cl-letf (((symbol-function 'ghostel-connection-close)
+                     (lambda (_conn status _reason)
+                       (setq closed status))))
+            (rexel--send-close conn))))
+      (unless (eq state 'open)
+        (cl-letf (((symbol-function 'ghostel-connection-close)
+                   (lambda (_conn status _reason)
+                     (setq closed status))))
+          (rexel--send-close conn)))
+      (should (eq 'closed (rexel--ws-ready-state ws)))
+      (should-not closed))))
+
+(ert-deftest rexel-test-disconnect-polls-global-wake-pipes ()
+  "Disconnect waits for a fallback process and Ghostel wake pipes."
+  (let* ((process (make-pipe-process :name "rexel-disconnect-poll" :noquery t))
+         (ws (rexel--make-ws :conn 7001 :process process :ready-state 'open))
+         (conn (rexel--make-conn :ws ws))
+         (rexel--conns (list conn))
+         (rexel--exit-timeout 0.02)
+         polled)
     (unwind-protect
-        (cl-letf (((symbol-function 'websocket-send)
-                   (lambda (&rest _) (cl-incf pings))))
-          (rexel--probe ws)
-          ;; One probe at a time.
-          (rexel--probe ws)
-          (should (= 1 pings))
-          ;; Something arrived meanwhile.
-          (process-put process :last-read (+ (float-time) 1))
-          (timer-event-handler (process-get process :probe))
-          (should (process-live-p process))
-          (should-not (process-get process :probe))
-          (process-put process :last-read (- (float-time) 1))
-          (rexel--probe ws)
-          (should (= 2 pings))
-          ;; An answer Emacs has not read yet counts.
-          (cl-letf (((symbol-function 'accept-process-output)
-                     (lambda (process &rest _)
-                       (process-put process :last-read (+ (float-time) 1)))))
-            (timer-event-handler (process-get process :probe)))
-          (should (process-live-p process))
-          (process-put process :last-read (- (float-time) 1))
-          (rexel--probe ws)
-          (should (= 3 pings))
-          (timer-event-handler (process-get process :probe))
-          (should-not (process-live-p process)))
-      (rexel-test--ws-delete ws))))
+        (cl-letf (((symbol-function 'rexel--forwards-leave) #'ignore)
+                  ((symbol-function 'rexel--destroy-held-sessions) #'ignore)
+                  ((symbol-function 'rexel--forget-session) #'ignore)
+                  ((symbol-function 'rexel--send-close)
+                   (lambda (_conn) process))
+                  ((symbol-function 'rexel--on-control-close) #'ignore)
+                  ((symbol-function 'ghostel-connection-close) #'ignore)
+                  ((symbol-function 'accept-process-output)
+                   (lambda (target &rest _)
+                     (push target polled)
+                     (sit-for 0.01))))
+          (rexel--disconnect conn))
+      (when (process-live-p process)
+        (delete-process process)))
+    (should (memq process polled))
+    (should (memq nil polled))))
+
+(ert-deftest rexel-test-ws-open-base-path-and-cleanup ()
+  "Terminal and connection paths retain reverse-proxy bases and open failures clean up."
+  (should (equal "/rex/api/data"
+                 (rexel--ws-path
+                  (rexel--ws-url "https://studio.ts.net/rex" "/api/data"))))
+  (let* ((process (make-pipe-process :name "rexel-open-cleanup" :noquery t))
+         (rexel--ws-connections nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'rexel--ensure-native-module) #'ignore)
+                  ((symbol-function 'rexel--ghostel-endpoint)
+                   (lambda (_endpoint) (list :emacs-stream process)))
+                  ((symbol-function 'ghostel-open-connection)
+                   (lambda (&rest _args) (error "open failed"))))
+          (should-error
+           (rexel--ws-open "https://studio.ts.net/rex" "/api/control"
+                           "rex.control.v1" #'ignore #'ignore #'ignore)
+           :type 'error)
+          (should-not (process-live-p process))
+          (should-not rexel--ws-connections))
+      (when (process-live-p process)
+        (delete-process process)))))
 
 (defun rexel-test--expire (write)
   "Run the timer of WRITE as if it were past its deadline."
@@ -2338,8 +2432,8 @@ The process was last read from SILENCE seconds ago, by default now."
   (let ((conn (rexel--make-conn :ws (rexel-test--ws)))
         seconds)
     (unwind-protect
-        (cl-letf (((symbol-function 'websocket-send-text)
-                   (lambda (_ws _text)
+        (cl-letf (((symbol-function 'ghostel-connection-send)
+                   (lambda (_conn _opcode _payload)
                      (setq seconds (- (timer-until
                                        (rexel--write-timer (car rexel--writes))
                                        (current-time)))))))
@@ -2488,255 +2582,38 @@ The process was last read from SILENCE seconds ago, by default now."
              0)))))
      0)))
 
-(ert-deftest rexel-test-ws-open-runs-messages-unwatched ()
-  "A message handler does not count as a write of the filter it runs in."
-  (let* ((socket (make-temp-name
-                  (expand-file-name "rexel-test" temporary-file-directory)))
-         (server (make-network-process :name "rexel-test-server" :server t
-                                       :family 'local :service socket :noquery t))
-         stack)
-    (unwind-protect
-        (let ((ws (rexel--ws-open socket "/api/data" "p" #'ignore
-                                  (lambda (_ws _frame)
-                                    (setq stack (car rexel--writes)))
-                                  #'ignore)))
-          (cl-letf (((symbol-function 'websocket-outer-filter)
-                     (lambda (ws _output)
-                       (funcall (websocket-on-message ws) ws nil))))
-            (rexel--ws-filter (websocket-conn ws) "x"))
-          (should (eq 'handler stack))
-          (delete-process (websocket-conn ws)))
-      (delete-process server)
-      (when (file-exists-p socket)
-        (delete-file socket)))))
-
-(ert-deftest rexel-test-send-stall-deletes-connection ()
-  "A control write that takes too long closes its connection."
+(ert-deftest rexel-test-generic-send-stall-closes-state ()
+  "A stalled generic control write closes with an immediate transport abort."
   (let* ((ws (rexel-test--ws))
-         (conn (rexel--make-conn :ws ws)))
+         (conn (rexel--make-conn :ws ws))
+         stalled)
+    (setf (rexel--ws-on-close ws)
+          (lambda (connection)
+            (setq stalled (rexel--ws-ready-state connection))))
     (unwind-protect
-        (cl-letf (((symbol-function 'websocket-send-text)
-                   (lambda (_ws _text)
-                     (rexel-test--expire (car rexel--writes)))))
+        (cl-letf (((symbol-function 'ghostel-connection-send)
+                   (lambda (_conn _opcode _payload)
+                     (rexel-test--expire (car rexel--writes))))
+                  ((symbol-function 'ghostel-connection-close)
+                   #'ignore))
           (rexel--send conn '((type . "hello")))
-          (should-not (process-live-p (websocket-conn ws))))
+          (should (eq 'closed stalled)))
       (rexel-test--ws-delete ws))))
 
-(ert-deftest rexel-test-filter-error-on-live-connection-surfaces ()
-  (let ((ws (rexel-test--ws)))
-    (unwind-protect
-        (cl-letf (((symbol-function 'websocket-outer-filter)
-                   (lambda (_ws _output) (error "Boom"))))
-          (should-error (rexel--ws-filter (websocket-conn ws) "x")))
-      (rexel-test--ws-delete ws))))
-
-(ert-deftest rexel-test-probe-skips-a-socket-being-written ()
-  "A ping would queue behind the write, which is watched itself."
-  (let ((ws (rexel-test--ws))
-        pings)
-    (unwind-protect
-        (cl-letf (((symbol-function 'websocket-send)
-                   (lambda (&rest _) (cl-incf pings))))
-          (setq pings 0)
-          (rexel--watched-write (websocket-conn ws) #'ignore
-                                (lambda () (rexel--probe ws))
-                                0)
-          (should (= 0 pings))
-          (rexel--probe ws)
-          (should (= 1 pings)))
-      (rexel-test--ws-delete ws))))
-
-(ert-deftest rexel-test-filter-is-no-write ()
-  "A filter does not count as a write, so a ping can go out from under one."
-  (let ((ws (rexel-test--ws))
-        filter ping)
-    (unwind-protect
-        (cl-letf (((symbol-function 'websocket-outer-filter)
-                   (lambda (ws _output)
-                     (setq filter (car rexel--writes))
-                     (rexel--probe ws)))
-                  ((symbol-function 'websocket-send)
-                   (lambda (&rest _) (setq ping (car rexel--writes)))))
-          (rexel--ws-filter (websocket-conn ws) "x")
-          (should-not (rexel--write-size filter))
-          (should ping)
-          (should (rexel--write-size ping)))
-      (rexel-test--ws-delete ws))))
-
-(ert-deftest rexel-test-probe-stall-deletes-connection ()
-  "A ping that finds the socket full closes its connection."
-  (let ((ws (rexel-test--ws))
-        watched)
-    (unwind-protect
-        (cl-letf (((symbol-function 'websocket-send)
-                   (lambda (_ws _frame)
-                     (setq watched (car rexel--writes))
-                     (when watched
-                       (rexel-test--expire watched)))))
-          (rexel--probe ws)
-          (should watched)
-          (should-not (process-live-p (websocket-conn ws))))
-      (rexel-test--ws-delete ws))))
-
-(ert-deftest rexel-test-pong-stall-deletes-connection ()
-  "The pong websocket.el sends from the filter is watched too."
-  (let ((ws (rexel-test--ws)))
-    (unwind-protect
-        (cl-letf (((symbol-function 'websocket-outer-filter)
-                   (lambda (_ws _output)
-                     (rexel-test--expire (car rexel--writes))
-                     (error "Output file descriptor is closed"))))
-          (rexel--ws-filter (websocket-conn ws) "x")
-          (should-not (process-live-p (websocket-conn ws))))
-      (rexel-test--ws-delete ws))))
-
-(ert-deftest rexel-test-probe-send-error-closes-connection ()
-  (let ((ws (rexel-test--ws)))
-    (unwind-protect
-        (cl-letf (((symbol-function 'websocket-send)
-                   (lambda (&rest _) (error "Gone"))))
-          (rexel--probe ws)
-          (should-not (process-live-p (websocket-conn ws))))
-      (rexel-test--ws-delete ws))))
-
-(ert-deftest rexel-test-leave-servers-sends-close-frames ()
-  "Only an open connection that is not being written to gets the frame."
-  (let* ((open (rexel-test--ws))
-         (opening (rexel-test--ws 'connecting))
-         (busy (rexel-test--ws))
-         (all (list open opening busy))
-         (rexel--conns (mapcar (lambda (ws) (rexel--make-conn :ws ws)) all))
-         sent)
-    (unwind-protect
-        (cl-letf (((symbol-function 'process-send-string)
-                   (lambda (process string) (push (cons process string) sent))))
-          (rexel--watched-write (websocket-conn busy) #'ignore
-                                #'rexel--leave-servers 0)
-          ;; The server takes an unmasked close frame for a drop.
-          (should (equal (list (cons (websocket-conn open)
-                                     (unibyte-string #x88 #x82 0 0 0 0 3 233)))
-                         sent)))
-      (mapc #'rexel-test--ws-delete all))))
-
-(ert-deftest rexel-test-leave-servers-closes-forwards-first ()
-  "The tunnel blocks are closed while the connections still take requests."
-  (let* ((open (rexel-test--ws))
-         (rexel--conns (list (rexel--make-conn :ws open)))
-         order)
-    (unwind-protect
-        (cl-letf (((symbol-function 'rexel--forwards-leave)
-                   (lambda () (push 'forwards order)))
-                  ((symbol-function 'process-send-string)
-                   (lambda (&rest _) (push 'close-frame order))))
-          (rexel--leave-servers)
-          (should (equal '(forwards close-frame) (reverse order))))
-      (rexel-test--ws-delete open))))
-
-(ert-deftest rexel-test-leave-servers-does-not-redial ()
-  "Neither the server's close in answer nor a stalled frame redials."
-  (let* ((answered (rexel-test--ws))
-         (stalled (rexel-test--ws))
-         (all (list answered stalled))
-         (rexel--conns (mapcar (lambda (ws) (rexel--make-conn :ws ws)) all))
-         (rexel--exit-timeout 2)
-         closed deadline)
-    (dolist (ws all)
-      (setf (websocket-on-close ws) (lambda (ws) (push ws closed))))
-    (unwind-protect
-        (cl-letf (((symbol-function 'process-send-string)
-                   (lambda (process _string)
-                     (when (eq process (websocket-conn stalled))
-                       (let ((write (car rexel--writes)))
-                         (setq deadline (- (rexel--write-deadline write)
-                                           (float-time)))
-                         (rexel-test--expire write))
-                       (error "Process not running")))))
-          (rexel--leave-servers)
-          (should (< 1 deadline 3))
-          (should-not (process-live-p (websocket-conn stalled)))
-          (dolist (ws all)
-            (websocket-try-callback 'websocket-on-close 'on-close ws))
-          (should-not closed))
-      (mapc #'rexel-test--ws-delete all))))
-
-(ert-deftest rexel-test-leave-servers-survives-a-broken-connection ()
-  (let* ((open (rexel-test--ws))
-         (rexel--conns (list (rexel--make-conn :ws nil)
-                             (rexel--make-conn :ws open)))
-         (sent 0))
-    (unwind-protect
-        (cl-letf (((symbol-function 'process-send-string)
-                   (lambda (&rest _) (cl-incf sent))))
-          (rexel--leave-servers)
-          (should (= 1 sent)))
-      (rexel-test--ws-delete open))))
-
-(ert-deftest rexel-test-pty-out-probes-unanswered-write ()
-  (rexel-test--with-fake-conn _sent
-    (let ((control (rexel-test--ws))
-          (data (rexel-test--ws))
-          pinged)
-      (setf (rexel--conn-ws rexel--conn) control)
-      (setq rexel--stream (rexel--make-stream :ws data))
-      (unwind-protect
-          (cl-letf (((symbol-function 'websocket-send)
-                     (lambda (ws _frame) (push ws pinged))))
-            (rexel--pty-out "a")
-            (should-not pinged)
-            (rexel--pty-out "b")
-            (rexel--pty-out "c")
-            ;; The control and the data connection, once each.
-            (should (= 2 (length pinged)))
-            (should (memq control pinged))
-            (should (memq data pinged)))
-        (rexel-test--ws-delete control)
-        (rexel-test--ws-delete data)))))
-
-(ert-deftest rexel-test-ws-open-gives-up-on-silent-unix-socket ()
-  "A Unix socket that accepts and never answers counts as closed."
-  (let* ((socket (make-temp-name
-                  (expand-file-name "rexel-test" temporary-file-directory)))
-         (server (make-network-process :name "rexel-test-server" :server t
-                                       :family 'local :service socket :noquery t))
-         (rexel--connect-timeout 0.05)
-         closed)
-    (unwind-protect
-        (let ((ws (rexel--ws-open socket "/api/data" "p" #'ignore #'ignore
-                                  (lambda (_ws) (setq closed t)))))
-          (with-timeout (3 nil)
-            (while (not closed)
-              (accept-process-output nil 0.01)))
-          (should closed)
-          (should-not (process-live-p (websocket-conn ws))))
-      (delete-process server)
-      (when (file-exists-p socket)
-        (delete-file socket)))))
-
-(ert-deftest rexel-test-ws-open-keeps-an-opened-connection ()
-  "The open timeout leaves a connection alone once it opened, or its answer
-is waiting to be read."
-  (let* ((socket (make-temp-name
-                  (expand-file-name "rexel-test" temporary-file-directory)))
-         (server (make-network-process :name "rexel-test-server" :server t
-                                       :family 'local :service socket :noquery t))
-         (rexel--connect-timeout 0.02))
-    (unwind-protect
-        (let ((opened (rexel--ws-open socket "/api/data" "p"
-                                      #'ignore #'ignore #'ignore))
-              (waiting (rexel--ws-open socket "/api/data" "p"
-                                       #'ignore #'ignore #'ignore)))
-          (setf (websocket-ready-state opened) 'open)
-          (cl-letf (((symbol-function 'accept-process-output)
-                     (lambda (&rest _)
-                       (setf (websocket-ready-state waiting) 'open))))
-            (sleep-for 0.1))
-          (should (process-live-p (websocket-conn opened)))
-          (should (process-live-p (websocket-conn waiting)))
-          (delete-process (websocket-conn opened))
-          (delete-process (websocket-conn waiting)))
-      (delete-process server)
-      (when (file-exists-p socket)
-        (delete-file socket)))))
+(ert-deftest rexel-test-explicit-control-close-uses-generic-api ()
+  "Leaving or disconnecting uses Ghostel close, not process writes."
+  (let* ((ws (rexel-test--ws))
+         (conn (rexel--make-conn :ws ws))
+         (rexel--conns (list conn))
+         closes)
+    (cl-letf (((symbol-function 'ghostel-connection-close)
+               (lambda (conn status reason)
+                 (push (list conn status reason) closes)))
+              ((symbol-function 'rexel--forwards-leave) #'ignore)
+              ((symbol-function 'rexel--destroy-held-sessions) #'ignore)
+              ((symbol-function 'rexel--ssh-close-all) #'ignore))
+      (rexel--leave-servers))
+    (should (equal '((7001 1001 "")) closes))))
 
 (ert-deftest rexel-test-shell-process ()
   "The shell is the process under the login wrapper, else the foreground."
@@ -2766,7 +2643,7 @@ is waiting to be read."
 
 (ert-deftest rexel-test-command-running-follows-processes ()
   "A command runs while another process than the shell is in the foreground."
-  (rexel-test--with-fake-conn _sent
+  (rexel-test--with-fake-conn sent
     (puthash "b" (current-buffer) (rexel--conn-blocks rexel--conn))
     (let ((login '((name . "login") (pid . 1)))
           (bash '((name . "bash") (pid . 2)))
@@ -2787,7 +2664,7 @@ is waiting to be read."
 
 (ert-deftest rexel-test-exec-ends-prompt-marks ()
   "OSC 133 marks hide the reported processes until the shell execs."
-  (rexel-test--with-fake-conn _sent
+  (rexel-test--with-fake-conn sent
     (puthash "b" (current-buffer) (rexel--conn-blocks rexel--conn))
     (let* ((login '((name . "login") (pid . 1)))
            (shell '((name . "bash") (pid . 2) (path . "/opt/bash") (argv0 . "-bash")))
@@ -2816,7 +2693,7 @@ is waiting to be read."
 
 (ert-deftest rexel-test-exec-noticed-without-ancestors ()
   "An exec shows in a report of the shell alone, under the same pid."
-  (rexel-test--with-fake-conn _sent
+  (rexel-test--with-fake-conn sent
     (puthash "b" (current-buffer) (rexel--conn-blocks rexel--conn))
     (let ((shell '((name . "bash") (pid . 2) (path . "/opt/bash") (argv0 . "-bash")))
           (plain '((name . "bash") (pid . 2) (path . "/bin/bash") (argv0 . "bash")))
@@ -2833,23 +2710,6 @@ is waiting to be read."
       (rexel--on-block-event rexel--conn (rexel-test--process-event sleep other))
       (should (= 5 rexel--shell-pid))
       (should-not ghostel--command-running))))
-
-(ert-deftest rexel-test-replies-dropped ()
-  "Replies made while parsing the stream are dropped, typed bytes are sent."
-  (with-temp-buffer
-    (setq rexel--conn 'fake
-          rexel--stream (rexel--make-stream :marker "\e_rex1;1;")
-          rexel--data-state 'live
-          ghostel--term 'fake
-          ghostel--pty-out-function #'rexel--pty-out)
-    (cl-letf (((symbol-function 'ghostel--write-vt)
-               (lambda (&rest _) (ghostel--pty-out "\e[?62;22c") 0))
-              ((symbol-function 'ghostel--invalidate) #'ignore)
-              ((symbol-function 'rexel--flush-out) #'ignore))
-      (rexel--on-live-bytes "\e[c")
-      (should-not rexel--out-pending)
-      (ghostel--pty-out "typed")
-      (should (equal "typed" rexel--out-pending)))))
 
 (ert-deftest rexel-test-read-host-starts-server ()
   "The server starts only with no host known and as the option allows."
@@ -3254,8 +3114,8 @@ takes the views to apply and then the IDs of the blocks."
           (kill-buffer kept))))))
 
 (defmacro rexel-test--with-block-buffer (sent buf &rest body)
-  "Run BODY with BUF a buffer of block \"block:00000k\" in session \"k\" that has no stream.
-The requests of its fake connection collect in SENT."
+  "Run BODY with BUF a streamless block in session \"k\".
+BUF is block \"block:00000k\"; the fake connection's requests collect in SENT."
   (declare (indent 2))
   `(rexel-test--with-fake-conn ,sent
      (let ((,buf (generate-new-buffer "rexel-test-block"))
@@ -3403,7 +3263,7 @@ The requests of its fake connection collect in SENT."
 
 (ert-deftest rexel-test-undo-close-connection ()
   "The connection of the last close is used, else the current block's."
-  (rexel-test--with-fake-conn _sent
+  (rexel-test--with-fake-conn sent
     (let* ((closed (rexel--make-conn :endpoints (list "closed") :client-id t))
            (rexel--undo-conn closed)
            (asked nil))
@@ -3525,7 +3385,8 @@ A session made for the move is destroyed."
 
 (ert-deftest rexel-test-move-tab-attached-target ()
   "A target attached already is not attached again."
-  (rexel-test--with-block-buffer sent _buf
+  (rexel-test--with-block-buffer sent buf-unused
+    (ignore buf-unused)
     (let ((conn rexel--conn))
       (setf (alist-get "t" (rexel--conn-sessions conn) nil nil #'equal) "dest")
       (rexel--move-tab conn "k" "block:00000k" "t")
@@ -4322,7 +4183,7 @@ passed on.  Return (PROMPTS . METHODS), the methods oldest first."
 
 (ert-deftest rexel-test-block-mode-hook-error-keeps-view ()
   "A view is applied whole when the mode hook signals in each of its blocks."
-  (rexel-test--with-fake-conn _sent
+  (rexel-test--with-fake-conn sent
     (let ((conn rexel--conn)
           (rexel-block-mode-hook (list (lambda () (error "Hook failed"))))
           (debug-on-error nil)
@@ -4473,6 +4334,7 @@ calls ANSWER, a function."
   `(rexel-test--with-block-buffer ,sent ,buf
      (let ((,browsed nil)
            (rexel--open-asking nil))
+       (ignore ,buf)
        (cl-letf (((symbol-function 'rexel--prompt-later) #'funcall)
                  ((symbol-function 'browse-url)
                   (lambda (url &rest _)
@@ -4906,7 +4768,7 @@ action's function runs at once."
 
 (ert-deftest rexel-test-declaration-not-sent ()
   "A declaration that cannot be sent keeps nothing from the welcome."
-  (rexel-test--with-fake-conn _sent
+  (rexel-test--with-fake-conn sent
     (let ((conn rexel--conn)
           (rexel--actions nil)
           (rexel--conns nil)
@@ -5026,13 +4888,13 @@ action's function runs at once."
   "A message over the server's limit is not sent."
   (let ((conn (rexel--make-conn
                :max-bytes 64
-               :ws (websocket-inner-create :conn nil :url "u"
+               :ws (rexel--make-ws :conn nil :address "u"
                                            :ready-state 'open)))
         (written nil))
     (cl-letf (((symbol-function 'rexel--watched-write)
                (lambda (_process _on-stall _function size) (push size written))))
       (rexel--send conn '((type . "request") (id . "1")))
-      (should (equal '(27) written))
+      (should (equal '(33) written))
       (should (string-match-p
                "over the Rex server limit of 64"
                (cadr (should-error
@@ -5047,7 +4909,7 @@ action's function runs at once."
 
 (ert-deftest rexel-test-request-send-fails ()
   "A request that cannot be sent signals and waits for no answer."
-  (rexel-test--with-fake-conn _sent
+  (rexel-test--with-fake-conn sent
     (cl-letf (((symbol-function 'rexel--send)
                (lambda (&rest _) (error "Too large"))))
       (should-error (rexel--request rexel--conn "session.list" nil #'ignore)))
@@ -5145,7 +5007,7 @@ action's function runs at once."
 (ert-deftest rexel-test-request-answered-once ()
   "A write that is given up closes the connection, which answers the request."
   (dolist (payload '(nil ((session_id . "other"))))
-    (rexel-test--with-block-buffer _sent buf
+    (rexel-test--with-block-buffer sent buf
       (let* ((conn rexel--conn)
              (rexel--conns (list conn))
              (answers nil)
@@ -5339,7 +5201,7 @@ action's function runs at once."
 
 (ert-deftest rexel-test-connect-host ()
   "A server is connected to by its label, and CALLBACK runs once it is."
-  (rexel-test--with-fake-conn _sent
+  (rexel-test--with-fake-conn sent
     (let* ((conn rexel--conn)
            (rexel--conns nil)
            (rexel--actions nil)
@@ -5370,7 +5232,7 @@ action's function runs at once."
         (should (= 2 called))
         (should (member "rexel: Broke" messages))
         ;; Connected, CALLBACK runs at once.
-        (cl-letf (((symbol-function 'websocket-openp) #'always))
+        (cl-letf (((symbol-function 'rexel--ws-openp) #'always))
           (rexel-connect "studio" callback)
           (rexel-connect "studio"))
         (should (= 3 called))
@@ -5407,86 +5269,44 @@ action's function runs at once."
         (should-not rexel--conns)))))
 
 (ert-deftest rexel-test-disconnect ()
-  "Disconnecting leaves the sessions running and forgets the connection."
-  (rexel-test--with-block-buffer sent buf
-    (let* ((conn rexel--conn)
-           (ws (rexel-test--ws))
-           (process (websocket-conn ws))
-           (other (rexel--make-conn :host "studio" :client-id t))
-           (rexel--conns (list other conn))
-           (rexel--exit-timeout 2)
-           (log nil)
-           (answers nil)
-           (rexel-connection-functions
-            (list (lambda (host state) (push (list host state) log)))))
-      (setf (rexel--conn-ws conn) ws
-            (websocket-on-close ws) (lambda (_ws) (push 'on-close log))
-            (websocket-on-message ws) (lambda (_ws _frame) (push 'message log)))
-      (rexel-request nil "session.list" nil
-                     (lambda (_result err) (push (alist-get 'code err) answers)))
-      (cl-letf (((symbol-function 'process-send-string)
-                 (lambda (_process string)
-                   (push (list string (buffer-live-p buf)) log)))
-                ;; The server sends something more before it closes.
-                ((symbol-function 'accept-process-output)
-                 (lambda (&rest _)
-                   (push 'wait log)
-                   (funcall (websocket-on-message ws) ws nil)
-                   (delete-process process)))
-                ((symbol-function 'message) #'ignore))
-        (should-not (rexel-disconnect nil))
-        (should (equal `((,(unibyte-string #x88 #x82 0 0 0 0 3 233) nil)
-                         wait (nil closed))
-                       (reverse log)))
-        (should (equal (list other) rexel--conns))
-        (should (equal '("closed") answers))
-        ;; The programs run on.
-        (dolist (method '("session.destroy" "block.close"))
-          (should-not (rexel-test--find method sent)))
-        ;; Without a connection nothing happens.
-        (setq log nil)
-        (rexel-disconnect nil)
-        (should-not log)))))
+  "Disconnecting sends a generic close status and forgets the connection."
+  (let* ((ws (rexel-test--ws))
+         (conn (rexel--make-conn :ws ws :sessions nil))
+         (rexel--conns (list conn))
+         closes)
+    (cl-letf (((symbol-function 'rexel--forwards-leave) #'ignore)
+              ((symbol-function 'rexel--destroy-held-sessions) #'ignore)
+              ((symbol-function 'rexel--forget-session) #'ignore)
+              ((symbol-function 'accept-process-output) #'ignore)
+              ((symbol-function 'ghostel-connection-close)
+               (lambda (conn status reason)
+                 (push (list conn status reason) closes)))
+              ((symbol-function 'message) #'ignore))
+      (rexel-disconnect nil))
+    (should (equal '((7001 1001 "")) closes))
+    (should-not rexel--conns)))
 
 (ert-deftest rexel-test-disconnect-without-answer ()
-  "A connection the server does not close, or that is not open, is given up."
-  (dolist (state '(open connecting lost))
-    (rexel-test--with-fake-conn _sent
-      (let* ((conn rexel--conn)
-             (ws (rexel-test--ws (if (eq state 'lost) 'open state)))
-             (rexel--conns (list conn))
-             (rexel--exit-timeout 0.05)
-             (log nil)
-             (messages nil)
-             (rexel-connection-functions
-              (list (lambda (_host state) (push state log)))))
-        (setf (rexel--conn-ws conn) ws
-              (websocket-on-close ws) (lambda (_ws) (rexel--on-dial-close conn))
-              (rexel--conn-client-id conn) (eq state 'open)
-              (rexel--conn-untried conn) '("http://next")
-              (rexel--conn-on-ready conn) (list (lambda (_conn) (push 'ready log)))
-              (rexel--conn-sessions conn) (list (cons "s" "work")))
-        (set-process-sentinel (websocket-conn ws)
-                              (websocket-sentinel "u" nil nil nil nil nil nil))
-        (cl-letf (((symbol-function 'process-send-string) #'ignore)
-                  ((symbol-function 'rexel--dial)
-                   (lambda (&rest _) (push 'dial log)))
-                  ((symbol-function 'message)
-                   (lambda (&rest args)
-                     (push (apply #'format args) messages))))
-          (when (eq state 'lost)
-            (setf (rexel--conn-untried conn) nil)
-            (delete-process (websocket-conn ws))
-            (should (equal '(lost) log))
-            (setq log nil))
-          (let ((timer (rexel--conn-timer conn)))
-            (rexel-disconnect nil)
-            (should-not (memq timer timer-list))))
-        (should-not (process-live-p (websocket-conn ws)))
-        (should-not rexel--conns)
-        (should (equal '(closed) log))
-        (should (equal "rexel: control connection to none closed"
-                       (car messages)))))))
+  "A connecting or open connection is forgotten without process deletion."
+  (dolist (state '(open connecting))
+    (let* ((ws (rexel-test--ws state))
+           (conn (rexel--make-conn :ws ws :sessions nil))
+           (rexel--conns (list conn))
+           (rexel--exit-timeout 0.02)
+           closes)
+      (cl-letf (((symbol-function 'rexel--forwards-leave) #'ignore)
+                ((symbol-function 'rexel--destroy-held-sessions) #'ignore)
+                ((symbol-function 'rexel--forget-session) #'ignore)
+                ((symbol-function 'accept-process-output) #'ignore)
+                ((symbol-function 'ghostel-connection-close)
+                 (lambda (conn status reason)
+                   (push (list conn status reason) closes)))
+                ((symbol-function 'message) #'ignore))
+        (rexel-disconnect nil))
+      (should (if (eq state 'open)
+                  (equal '((7001 1001 "")) closes)
+                  (equal '((7001 nil nil)) closes)))
+      (should-not rexel--conns))))
 
 (ert-deftest rexel-test-disconnect-destroys-held-sessions ()
   "A session kept only for `rexel-undo-close' is destroyed, as when Emacs exits."
@@ -5510,7 +5330,7 @@ action's function runs at once."
 
 (ert-deftest rexel-test-connection-functions ()
   "A connection tells when it opens, drops and is given up, each once."
-  (rexel-test--with-fake-conn _sent
+  (rexel-test--with-fake-conn sent
     (let* ((conn rexel--conn)
            (rexel--conns (list conn))
            (rexel--actions nil)
@@ -5788,7 +5608,7 @@ action's function runs at once."
 
 (ert-deftest rexel-test-event-functions ()
   "Each event runs the functions before rexel acts on it, without its wrapper."
-  (rexel-test--with-block-buffer _sent buf
+  (rexel-test--with-block-buffer sent buf
     (let* ((conn rexel--conn)
            (seen nil)
            (messages nil)

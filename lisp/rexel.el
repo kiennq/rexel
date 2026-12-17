@@ -5,7 +5,7 @@
 ;; Author: Daniel Kraus <daniel@kraus.my>
 ;; URL: https://github.com/dakra/rexel
 ;; Version: 0.8.0
-;; Package-Requires: ((emacs "28.1") (ghostel "0.69.0") (websocket "1.15"))
+;; Package-Requires: ((emacs "28.1") (ghostel "0.70.0"))
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;; This file is NOT part of GNU Emacs.
@@ -25,6 +25,10 @@
 ;; and `rexel-project' in rexel-project.el the session of a project.
 ;; In a block buffer `rexel-prefix-key' (C-c C-r) prefixes the block and
 ;; session commands in `rexel-prefix-map'.
+;;
+;; The native terminal-stream integration and Ghostel WebSocket facade
+;; require a matching Ghostel release.  Upgrade Ghostel alongside Rexel;
+;; Ghostel and Rexel stay on separate release commits.
 ;;
 ;; A file dropped on a block buffer, pasted with `yank-media' or given to
 ;; `rexel-upload-file' is sent to the server's machine, and its path
@@ -62,10 +66,19 @@
 (require 'subr-x)
 (require 'url-util)
 (require 'ghostel)
-(require 'websocket)
 (require 'rexel-transfer)
 (require 'rexel-port-forward)
 (require 'rexel-ssh)
+
+(declare-function ghostel-open-connection "ghostel"
+                  (&rest args))
+(declare-function ghostel-connection-send "ghostel" (conn opcode payload))
+(declare-function ghostel-connection-close "ghostel" (conn &optional status reason))
+(declare-function ghostel-open-terminal "ghostel"
+                  (&rest args))
+(declare-function ghostel-terminal-ack "ghostel" (term mode &optional tail))
+(declare-function ghostel-terminal-close "ghostel" (term))
+(declare-function ghostel-ensure-module "ghostel-module-install" ())
 
 (defvar ghostel-annotation-function)
 (defvar ghostel-buffer-name-function)
@@ -96,6 +109,8 @@ rex on the host tells the socket of the user's server.  An entry
 replaces a host of the same label known to Rex."
   :type '(alist :key-type string
                 :value-type (choice string (repeat string))))
+
+
 
 (defcustom rexel-autostart-server t
   "Whether to start a Rex server when none is found.
@@ -294,11 +309,8 @@ A string in `kbd' syntax or a key vector."
 A write gets this long plus the time its size takes; see
 `rexel--watched-write'.")
 
-(defvar rexel--keepalive-interval 30
-  "Seconds a connection may stay silent before it is pinged.")
-
-(defvar rexel--keepalive-timer nil
-  "Timer of the next `rexel--keepalive' run, or nil.")
+(defvar rexel--ws-connections nil
+  "Tracked Rexel WebSocket compatibility connections.")
 
 (defvar rexel--default-port 7297
   "Port a Rex server listens on unless told another.")
@@ -403,8 +415,52 @@ used for, see `rexel--connect-directory'."
   (let ((case-fold-search nil))
     (string-match-p "\\`https?://" endpoint)))
 
+(defun rexel--named-pipe-endpoint-p (endpoint)
+  "Return non-nil if ENDPOINT names a Windows named pipe."
+  (and (stringp endpoint)
+       (let ((case-fold-search t))
+         (or (string-prefix-p "npipe:" endpoint)
+             (string-prefix-p "pipe:" endpoint)
+             (string-prefix-p "\\\\.\\pipe\\" endpoint)
+             (string-prefix-p "//./pipe/" endpoint)))))
+
+(defun rexel--named-pipe-name (endpoint)
+  "Return the Windows pipe name represented by named-pipe ENDPOINT.
+Accept both `npipe:////./pipe/NAME' and `\\\\.\\pipe\\NAME' forms."
+  (let ((name (if (string-match-p "\\`npipe:" endpoint)
+                  (substring endpoint (length "npipe:"))
+                (if (string-match-p "\\`pipe:" endpoint)
+                    (substring endpoint (length "pipe:"))
+                  endpoint))))
+    (when (and (stringp name)
+               (string-match "/pipe/" name))
+      (setq name (concat "\\\\.\\pipe\\"
+                         (mapconcat #'identity
+                                    (split-string
+                                     (substring name (+ (match-beginning 0) 6))
+                                     "/" t)
+                                    "\\"))))
+    (if (and (stringp name)
+             (string-prefix-p "\\\\.\\pipe\\" name))
+        name
+      nil)))
+
+(defun rexel--plain-network-endpoint-p (endpoint)
+  "Return non-nil if ENDPOINT is a plain HTTP URL owned by Zig."
+  (and (rexel--network-endpoint-p endpoint)
+       (string-prefix-p "http://" endpoint t)))
+
+(defun rexel--tcp-host-port (endpoint)
+  "Return (HOST PORT) for plain HTTP ENDPOINT."
+  (let* ((url (url-generic-parse-url endpoint))
+         (host (url-host url))
+         (port (url-port url)))
+    (when (and (stringp host)
+               (integerp port))
+      (list (replace-regexp-in-string "\\`\\[\\|\\]\\'" "" host) port))))
+
 (defun rexel--normalize-endpoint (address)
-  "Return the server ADDRESS as a socket path or an http, https or ssh URL.
+  "Return the server ADDRESS as a socket, pipe or an http, https or ssh URL.
 A unix:// URL or an absolute file name gives the socket path; an
 address without a scheme gives an https URL; an ssh:// URL stays one.
 Return nil for anything else, such as another scheme or an http URL
@@ -412,6 +468,7 @@ with user information or a query."
   (let ((case-fold-search t)
         (host-and-path "\\([^/@?#[:space:]]+\\(?:/[^?#[:space:]]*\\)?\\)\\'"))
     (cond ((not (stringp address)) nil)
+          ((rexel--named-pipe-endpoint-p address) address)
           ((string-match "\\`unix://\\(.*\\)\\'" address)
            (let ((path (url-unhex-string (match-string 1 address))))
              (and (file-name-absolute-p path) path)))
@@ -445,11 +502,13 @@ Emacs on Windows cannot."
 (defun rexel--endpoints (addresses)
   "Return the endpoints to try for the server ADDRESSES, in order.
 Unusable addresses and repeated endpoints are left out, and without
-`rexel--unix-sockets-p' socket paths and ssh:// URLs too."
+`rexel--unix-sockets-p' socket paths and ssh:// URLs too.  Windows named
+pipes remain usable and are not probed with `file-exists-p'."
   (delete-dups
    (mapcan #'rexel--with-default-port
            (seq-filter (lambda (endpoint)
                          (and endpoint (or (rexel--network-endpoint-p endpoint)
+                                           (rexel--named-pipe-endpoint-p endpoint)
                                            (rexel--unix-sockets-p))))
                        (mapcar #'rexel--normalize-endpoint addresses)))))
 
@@ -462,9 +521,8 @@ Unusable addresses and repeated endpoints are left out, and without
 
 (defun rexel--local-endpoint ()
   "Return the endpoint of this machine's server, or nil when it has none.
-It is the server's Unix socket when that accepts connections, and
-without `rexel--unix-sockets-p' the address of a TCP listener of the
-server, which on Windows listens on a named pipe."
+It is the server's Unix socket when that accepts connections.  On Windows
+it prefers the named-pipe listener, then falls back to a TCP listener."
   (let* ((status (rexel--rex-json "server" "status" "--json"))
          (endpoint (alist-get 'endpoint status))
          (socket (cond ((and endpoint (string-prefix-p "unix://" endpoint))
@@ -474,11 +532,22 @@ server, which on Windows listens on a named pipe."
                        (t "/run/rex/server.sock"))))
     (if (rexel--unix-sockets-p)
         (and (rexel--socket-live-p socket) socket)
-      (when-let* ((tcp (seq-find (lambda (listener)
-                                   (equal (alist-get 'transport listener) "tcp"))
-                                 (alist-get 'listeners status)))
-                  (address (car (append (alist-get 'addresses tcp) nil))))
-        (concat "http://" address)))))
+      (let ((pipe (seq-find
+                   (lambda (listener)
+                     (equal (alist-get 'transport listener) "named_pipe"))
+                   (alist-get 'listeners status))))
+        (if pipe
+            (let ((pipe-endpoint (or (alist-get 'endpoint pipe)
+                                     (and (rexel--named-pipe-endpoint-p endpoint)
+                                          endpoint))))
+              (and pipe-endpoint
+                   (rexel--normalize-endpoint pipe-endpoint)))
+          (when-let* ((tcp (seq-find
+                            (lambda (listener)
+                              (equal (alist-get 'transport listener) "tcp"))
+                            (alist-get 'listeners status)))
+                      (address (car (append (alist-get 'addresses tcp) nil))))
+            (concat "http://" address)))))))
 
 (defun rexel--hosts ()
   "Return the servers to attach to as (LABEL . ENDPOINTS) pairs.
@@ -507,6 +576,10 @@ order to try them.  This machine's server has label nil and is listed when
             "ws://rex")
           path))
 
+(defun rexel--ws-path (url)
+  "Return the HTTP request target of the WebSocket URL."
+  (url-filename (url-generic-parse-url url)))
+
 (defun rexel--open-network (endpoint)
   "Return a process connecting to the URL ENDPOINT, without waiting for it.
 The name lookup can block.  Signal an error if the connection fails at
@@ -522,170 +595,228 @@ once."
       (error "Cannot connect to %s" endpoint))
     proc))
 
+(defun rexel--open-socket (endpoint)
+  "Open the raw network process for ENDPOINT, including its SSH forward."
+  (if (rexel--network-endpoint-p endpoint)
+      (rexel--open-network endpoint)
+    (let* ((ssh (rexel--ssh-endpoint-p endpoint))
+           (socket (if ssh
+                       (or (rexel--ssh-local-socket endpoint)
+                           (error "No ssh forward to %s" endpoint))
+                     endpoint))
+           (process (make-network-process :name (format "rexel %s" endpoint)
+                                          :family 'local :service socket :coding 'binary)))
+      (when ssh (rexel--ssh-mark process endpoint))
+      process)))
+
+(cl-defstruct (rexel--ws (:constructor rexel--make-ws))
+  "A generic Ghostel WebSocket connection used by Rexel.
+CONN is the opaque Ghostel connection token, PROCESS is the optional
+compatibility Emacs process for an `:emacs-stream' endpoint, READY-STATE
+is connecting/open/closing/closed, and ON-* are Rexel callbacks."
+  conn address on-open on-message on-close ready-state close-status
+  process ssh last-write connect-timer)
+
+(defconst rexel--native-missing-message
+  "Rexel needs the matching Ghostel native module.  Update Ghostel and run M-x ghostel-module-compile."
+  "Actionable error when the generic Ghostel API is absent.")
+
+(defun rexel--ensure-native-module (&optional terminal)
+  "Ensure Ghostel's native module has the APIs Rexel needs.
+With TERMINAL, also require the terminal profile."
+  (condition-case err
+      (when (fboundp 'ghostel-ensure-module)
+        (ghostel-ensure-module))
+    (error
+     (user-error "%s  %s" rexel--native-missing-message
+                 (error-message-string err))))
+  (let ((missing
+         (seq-find
+          (lambda (name)
+            (not (fboundp name)))
+          (append
+           '(ghostel-open-connection ghostel-connection-send
+             ghostel-connection-close)
+           (and terminal
+                '(ghostel-open-terminal ghostel-terminal-ack
+                  ghostel-terminal-close))))))
+    (when missing
+      (user-error "%s  Missing API: %s" rexel--native-missing-message missing))))
+
+(defun rexel--ws-network-host (endpoint)
+  "Return the HTTP Host field for network ENDPOINT."
+  (let* ((url (url-generic-parse-url endpoint))
+         (host (url-host url))
+         (port (url-port url))
+         (default (if (equal (url-type url) "https") 443 80)))
+    (if (and host (= port default))
+        host
+      (format "%s:%d" host port))))
+
+(defun rexel--ws-cancel-connect-timer (ws)
+  "Cancel WS's native WebSocket connection timer."
+  (when-let* ((timer (rexel--ws-connect-timer ws)))
+    (cancel-timer timer)
+    (setf (rexel--ws-connect-timer ws) nil)))
+
+(defun rexel--ws-call (ws callback phase &rest args)
+  "Invoke CALLBACK for WS in PHASE with ARGS and report any error."
+  (when callback
+    (condition-case err
+        (apply callback ws args)
+      (error (rexel--ws-error ws phase err)))))
+
+(defun rexel--ws-openp (ws)
+  "Return non-nil if WS is open according to its tracked state."
+  (and (rexel--ws-p ws)
+       (eq (rexel--ws-ready-state ws) 'open)))
+
+(defun rexel--ws-send (ws opcode payload)
+  "Send PAYLOAD with OPCODE on WS through Ghostel."
+  (unless (rexel--ws-openp ws)
+    (error "WebSocket is not open"))
+  (let ((conn (rexel--ws-conn ws)))
+    (unless conn
+      (error "WebSocket has no Ghostel connection token"))
+    (ghostel-connection-send conn opcode payload)))
+
+(defun rexel--ws-send-text (ws text)
+  "Send TEXT as a native WebSocket text frame."
+  (let ((bytes (encode-coding-string text 'utf-8 t)))
+    (rexel--ws-send ws 1 bytes)))
+
+(defun rexel--ws-send-binary (ws bytes)
+  "Send unibyte BYTES as a native WebSocket binary frame."
+  (rexel--ws-send ws 2 bytes))
+
+(defun rexel--ws-note-write (ws time)
+  "Record TIME as WS's most recent upload pause."
+  (setf (rexel--ws-last-write ws) time))
+
+(defun rexel--ws-ignore-close (ws)
+  "Make WS's explicit close suppress and perform no close callback."
+  (setf (rexel--ws-on-close ws) #'ignore))
+
+(defun rexel--ws-finish (ws)
+  "Mark WS closed and notify its owner once."
+  (unless (eq (rexel--ws-ready-state ws) 'closed)
+    (setf (rexel--ws-ready-state ws) 'closed)
+    (setq rexel--ws-connections (delq ws rexel--ws-connections))
+    (rexel--ws-cancel-connect-timer ws)
+    (rexel--ws-call ws (rexel--ws-on-close ws) 'on-close)))
+
+(defun rexel--ws-close (ws &optional status reason)
+  "Explicitly close WS through Ghostel and perform Rexel cleanup itself.
+An explicit close suppresses Ghostel's close callback."
+  (when (and (rexel--ws-p ws)
+             (not (eq (rexel--ws-ready-state ws) 'closed)))
+    (setf (rexel--ws-ready-state ws) 'closing
+          (rexel--ws-close-status ws) status)
+    (let ((conn (rexel--ws-conn ws)))
+      (when conn
+        (ignore-errors
+          (if status
+              (ghostel-connection-close conn status reason)
+            (ghostel-connection-close conn nil nil)))))
+    (rexel--ws-finish ws)))
+
+(defun rexel--ghostel-endpoint (endpoint)
+  "Return the approved Ghostel endpoint plist for ENDPOINT.
+Plain HTTP is owned by Zig, named pipes use Zig named-pipe transport,
+and TLS, SSH and Unix streams stay an Emacs compatibility process."
+  (cond
+   ((rexel--named-pipe-endpoint-p endpoint)
+    (let ((name (rexel--named-pipe-name endpoint)))
+      (when name (list :named-pipe name))))
+   ((rexel--plain-network-endpoint-p endpoint)
+    (pcase-let ((`(,host ,port) (rexel--tcp-host-port endpoint)))
+      (when (and host port) (list :tcp host port))))
+   (t
+    (list :emacs-stream (rexel--open-socket endpoint)))))
+
 (defun rexel--ws-open (endpoint path protocol on-open on-message on-close)
-  "Open a WebSocket to PATH on the server at ENDPOINT asking for PROTOCOL.
-ENDPOINT is a Unix socket path, an http or https URL, or an ssh:// URL
-whose forward is ready.  ON-OPEN, ON-MESSAGE and ON-CLOSE are
-`websocket-open' callbacks.
-`websocket-open' cannot dial a Unix socket and blocks until a network
-connection is open, so the connection is made here and handed to
-websocket.el for the handshake and framing."
+  "Open a generic Ghostel WebSocket to PATH on ENDPOINT for PROTOCOL.
+ON-OPEN and ON-CLOSE receive the WebSocket; ON-MESSAGE receives
+\(WS OPCODE RAW-PAYLOAD).  ENDPOINT may be Unix, network, named pipe or SSH."
+  (rexel--ensure-native-module)
   (let* ((url (rexel--ws-url endpoint path))
-         (key (websocket-genkey))
-         (protocols (list protocol))
-         (coding-system-for-read 'binary)
-         (coding-system-for-write 'binary)
-         (network (rexel--network-endpoint-p endpoint))
-         (ssh (rexel--ssh-endpoint-p endpoint))
-         (conn (if network
-                   (rexel--open-network endpoint)
-                 (make-network-process
-                  :name (format "rexel %s" url) :buffer nil :family 'local
-                  :service (if ssh
-                               (or (rexel--ssh-local-socket endpoint)
-                                   (error "No ssh forward to %s" endpoint))
-                             endpoint)
-                  :coding 'binary)))
-         (ws (websocket-inner-create
-              :conn conn :url url :protocols protocols
-              ;; websocket.el also calls this after a refused handshake.
-              :on-open (lambda (ws) (when (websocket-openp ws) (funcall on-open ws)))
-              :on-message (lambda (ws frame)
-                            (rexel--unwatched
-                             (lambda () (funcall on-message ws frame))))
-              :on-close on-close
-              :on-error #'rexel--ws-error
-              :accept-string (websocket-calculate-accept key)))
-         (sentinel (websocket-sentinel url conn key protocols nil nil nil)))
-    (process-put conn :websocket ws)
-    (process-put conn :last-read (float-time))
-    (when ssh
-      (rexel--ssh-mark conn endpoint))
-    (unless (memq rexel--keepalive-timer timer-list)
-      (setq rexel--keepalive-timer
-            (run-at-time rexel--keepalive-interval nil #'rexel--keepalive)))
-    (set-process-filter conn #'rexel--ws-filter)
-    ;; A network connection is still opening here; its handshake is sent
-    ;; once the sentinel reports it open.  A peer that is gone by then
-    ;; fails the send and closes the process.
-    (set-process-sentinel
-     conn (lambda (process change)
-            (when (eq (process-status process) 'open)
-              (ignore-errors
-                (websocket-ensure-handshake url conn key protocols nil nil nil)))
-            ;; Ended by the peer before the WebSocket opened: through ssh, the
-            ;; server has stopped.
-            (when (and (eq (websocket-ready-state ws) 'connecting)
-                       (not (process-live-p process))
-                       (not (equal change "deleted\n")))
-              (rexel--ssh-stale process))
-            (funcall sentinel process change)))
-    (set-process-query-on-exit-flag conn nil)
-    (websocket-ensure-handshake url conn key protocols nil nil nil)
-    ;; Emacs runs no sentinel for some failed connections, and a server
-    ;; may accept one and never answer.
-    (run-at-time rexel--connect-timeout nil
-                 (lambda ()
-                   ;; Emacs waiting on something else leaves the answer unread.
-                   (when (and (eq (websocket-ready-state ws) 'connecting)
-                              (process-live-p conn))
-                     (accept-process-output conn 0 nil 1))
-                   (when (and (eq (websocket-ready-state ws) 'connecting)
-                              (process-live-p conn))
-                     (rexel--ssh-stale conn)
-                     (delete-process conn))))
-    ws))
-
-(defun rexel--ws-filter (process output)
-  "Pass PROCESS OUTPUT to websocket.el once a whole frame is buffered.
-`websocket-outer-filter' copies all buffered input on every read, so
-a large frame arriving in many reads would cost quadratic time."
-  (process-put process :last-read (float-time))
-  (let* ((ws (process-get process :websocket))
-         (head (websocket-inflight-input ws))
-         (queued (cons output (process-get process :queued)))
-         (have (+ (length head) (apply #'+ (mapcar #'length queued))))
-         ;; Server frames are unmasked: 1 opcode byte, length, payload.
-         (need (and head (eq (websocket-ready-state ws) 'open)
-                    (catch 'websocket-incomplete-frame
-                      (let ((len (websocket-get-payload-len
-                                  (substring head 1 (min 10 (length head))))))
-                        (+ 1 (cdr len) (car len)))))))
-    (if (and need (< have need))
-        (process-put process :queued queued)
-      (process-put process :queued nil)
-      (condition-case err
-          ;; websocket.el answers a ping from here.
-          (rexel--watched-write
-           process nil
+         (ghostel-endpoint (rexel--ghostel-endpoint endpoint))
+         (process (and (eq (car ghostel-endpoint) :emacs-stream)
+                       (cadr ghostel-endpoint)))
+         (ws (rexel--make-ws
+              :conn nil :address url :process process
+              :ssh (and (rexel--ssh-endpoint-p endpoint)
+                        (rexel--ssh-get endpoint))
+              :on-open on-open :on-message on-message :on-close on-close
+              :ready-state 'connecting)))
+    (unless ghostel-endpoint
+      (error "Cannot map Rex endpoint %s to a Ghostel endpoint" endpoint))
+    (push ws rexel--ws-connections)
+    (setf (rexel--ws-connect-timer ws)
+          (run-at-time
+           rexel--connect-timeout nil
            (lambda ()
-             (websocket-outer-filter ws (apply #'concat (nreverse queued)))))
-        ;; Errors matter only while the connection lives: a message handler
-        ;; can close WS while a ping waits behind the message, and a stalled
-        ;; pong deletes the process.
-        (error (when (process-live-p process)
-                 (signal (car err) (cdr err))))))))
-
-(defun rexel--keepalive ()
-  "Probe every connection silent for `rexel--keepalive-interval'.
-Run again when the next connection falls due, until none is left."
-  (let ((now (float-time))
-        next)
-    (dolist (process (process-list))
-      (when-let* ((read (process-get process :last-read))
-                  ((process-live-p process)))
-        (let ((due (+ read rexel--keepalive-interval)))
-          (when (<= due now)
-            (rexel--probe (process-get process :websocket))
-            (setq due (+ now rexel--keepalive-interval)))
-          (setq next (min due (or next due))))))
-    (when rexel--keepalive-timer
-      (cancel-timer rexel--keepalive-timer))
-    (setq rexel--keepalive-timer
-          (and next (run-at-time (max 1 (- next now)) nil #'rexel--keepalive)))))
-
-(defun rexel--probe (ws)
-  "Ping the open WS and close its connection if the server stays silent.
-A connection has one probe at a time.  Closing it runs the on-close
-callback of WS, which redials or resumes.  A write in progress on the
-connection is watched itself, and a ping would only queue behind it."
-  (let ((process (websocket-conn ws))
-        (sent (float-time)))
-    (when (and (eq (websocket-ready-state ws) 'open)
-               (not (process-get process :probe))
-               (not (rexel--write-earliest process)))
-      (condition-case nil
-          (progn
-            ;; The server closes a connection on a ping without payload.
-            (rexel--watched-write
-             process nil
-             (lambda ()
-               (websocket-send ws (make-websocket-frame
-                                   :opcode 'ping :payload "rexel" :completep t)))
-             0)
-            (process-put
-             process :probe
-             (run-at-time rexel--connect-timeout nil
-                          (lambda ()
-                            (process-put process :probe nil)
-                            (when (process-live-p process)
-                              ;; Emacs waiting on another process leaves
-                              ;; the answer unread.
-                              (when (< (process-get process :last-read) sent)
-                                (accept-process-output process 0 nil 1))
-                              (when (and (< (process-get process :last-read) sent)
-                                         (process-live-p process))
-                                ;; ssh notices a dead peer only after 45 s.
-                                (rexel--ssh-stale process)
-                                (delete-process process)))))))
-        (error (delete-process process))))))
+             (when (and (eq (rexel--ws-ready-state ws) 'connecting)
+                        process (process-live-p process))
+               (accept-process-output process 0.05 nil 1))
+             (unless (processp process)
+               (when (eq (rexel--ws-ready-state ws) 'connecting)
+                 (accept-process-output nil 0.05)))
+             (when (eq (rexel--ws-ready-state ws) 'connecting)
+               (rexel--ssh-stale ws)
+               (rexel--ws-close ws nil "connection timed out")))))
+    (let ((args (append
+                 (list :endpoint ghostel-endpoint
+                       :path (rexel--ws-path url)
+                       :protocol protocol)
+                 (when (and (eq (car ghostel-endpoint) :emacs-stream)
+                            (rexel--network-endpoint-p endpoint))
+                   (list :host (rexel--ws-network-host endpoint)))
+                 (list
+                  :on-open
+                  (lambda (conn)
+                    (setf (rexel--ws-conn ws) conn
+                          (rexel--ws-ready-state ws) 'open)
+                    (rexel--ws-cancel-connect-timer ws)
+                    (rexel--ws-call ws on-open 'on-open))
+                  :on-message
+                  (lambda (_conn opcode payload)
+                    (when (and (eq (rexel--ws-ready-state ws) 'open)
+                               (memq opcode '(1 2)))
+                      (rexel--unwatched
+                       (lambda ()
+                         (rexel--ws-call ws on-message 'on-message payload)))))
+                  :on-close
+                  (lambda (_conn status _reason)
+                    (setf (rexel--ws-close-status ws) status)
+                    (when (eq (rexel--ws-ready-state ws) 'connecting)
+                      (rexel--ssh-stale ws))
+                    (if (eql status 403)
+                        (rexel--ws-error ws 'handshake
+                                         '(rexel--ws-http-error 403)))
+                    (rexel--ws-finish ws))))))
+      (condition-case err
+          (let ((conn (apply #'ghostel-open-connection args)))
+            (unless (integerp conn)
+              (error "Ghostel did not return a connection token"))
+            (setf (rexel--ws-conn ws) conn))
+        (error
+         (rexel--ws-cancel-connect-timer ws)
+         (setq rexel--ws-connections (delq ws rexel--ws-connections))
+         (setf (rexel--ws-ready-state ws) 'closed)
+         (rexel--ssh-stale ws)
+         (when (and process (process-live-p process))
+           (ignore-errors (delete-process process)))
+         (signal (car err) (cdr err)))))
+    ws))
 
 (defun rexel--ws-error (ws type err)
   "Report ERR signalled while running the TYPE callback of WS."
-  (if (equal err '(websocket-received-error-http-response 403))
+  (if (equal err '(rexel--ws-http-error 403))
       (message "rexel: %s: the server does not admit this user or device"
-               (websocket-url ws))
-    (message "rexel: %s callback on %s: %S" type (websocket-url ws) err)))
+               (rexel--ws-address ws))
+    (message "rexel: %s callback on %s: %S"
+             (rexel--ws-address ws) type err)))
 
 (defun rexel--send (conn object)
   "Send OBJECT as one JSON text message on CONN.
@@ -697,9 +828,17 @@ a connection that sends one."
     (when (and max (> (string-bytes text) max))
       (error "A message of %d bytes is over the Rex server limit of %d"
              (string-bytes text) max))
-    (rexel--watched-write (websocket-conn ws) nil
-                          (lambda () (websocket-send-text ws text))
-                          (string-bytes text))))
+    (let ((accepted
+           (rexel--watched-write
+            (rexel--ws-conn ws)
+            (lambda ()
+              (rexel--ws-close ws nil "control write stalled"))
+            (lambda () (rexel--ws-send-text ws text))
+            (string-bytes text))))
+      (unless accepted
+        (when (rexel--ws-openp ws)
+          (error "Ghostel send queue is full")))
+      accepted)))
 
 (defun rexel--error-string (err)
   "Format a server ERR object."
@@ -813,7 +952,7 @@ HOST is a (LABEL . ENDPOINTS) pair as `rexel--hosts' returns them."
          (conn (seq-find (lambda (c) (equal (rexel--conn-endpoints c) endpoints))
                          rexel--conns)))
     (cond
-     ((and conn (websocket-openp (rexel--conn-ws conn))
+     ((and conn (rexel--ws-openp (rexel--conn-ws conn))
            (rexel--conn-client-id conn))
       (funcall callback conn))
      (conn
@@ -823,12 +962,14 @@ HOST is a (LABEL . ENDPOINTS) pair as `rexel--hosts' returns them."
       ;; Unless opening, or open and not yet welcomed.
       (unless (or (rexel--conn-forwarding conn)
                   (when-let* ((ws (rexel--conn-ws conn)))
-                    (process-live-p (websocket-conn ws))))
+                     (memq (rexel--ws-ready-state ws)
+                           '(connecting open))))
         (setf (rexel--conn-delay conn) nil)
         (rexel--reconnect conn)))
      (t
       (unless (seq-some (lambda (e) (or (rexel--network-endpoint-p e)
                                         (rexel--ssh-endpoint-p e)
+                                         (rexel--named-pipe-endpoint-p e)
                                         (file-exists-p e)))
                         endpoints)
         (user-error "Rex server socket %s does not exist" (car endpoints)))
@@ -862,8 +1003,9 @@ Signal the last error if none can be dialled."
                         (lambda (_ws)
                           (setf (rexel--conn-endpoint conn) endpoint)
                           (rexel--send-hello conn))
-                        (lambda (_ws frame)
-                          (rexel--on-control-message conn (websocket-frame-text frame)))
+                        (lambda (_ws raw)
+                          (rexel--on-control-message
+                           conn (decode-coding-string raw 'utf-8 t)))
                         (lambda (ws)
                           (when (eq ws (rexel--conn-ws conn))
                             (rexel--on-dial-close conn)))))
@@ -1002,7 +1144,7 @@ Return non-nil if there were any."
                (let ((callbacks (nreverse (rexel--conn-on-ready conn))))
                  (setf (rexel--conn-on-ready conn) nil)
                  (dolist (callback callbacks) (funcall callback conn))))
-           (websocket-close (rexel--conn-ws conn))
+           (rexel--ws-close (rexel--conn-ws conn))
            (message "rexel: server speaks %s revision %s, rexel needs %s revision %d; update Rex"
                     protocol revision "rex.control.v1" rexel--api-revision))))
       ("response"
@@ -1068,26 +1210,26 @@ redial that fails."
   "Seconds Emacs waits for a server's answer when it exits or disconnects.")
 
 (defun rexel--send-close (conn)
-  "Send CONN's control connection a close frame and return its process.
-The server ends this client at once and closes the connection, which redials
-nothing; what it still sends is ignored.  Return nil without an open connection
-and for one being written to, as the frame would wait behind that write."
+  "Explicitly close CONN's control connection and return its fallback process.
+The server ends this client at once and the close callback is suppressed.
+Return the fallback Emacs process for an open or connecting connection."
   (let* ((ws (rexel--conn-ws conn))
-         (process (and ws (websocket-conn ws)))
-         (rexel--connect-timeout rexel--exit-timeout))
-    (when (and ws (eq (websocket-ready-state ws) 'open)
-               (not (rexel--write-earliest process)))
-      (setf (websocket-on-close ws) #'ignore
-            (websocket-on-message ws) #'ignore)
-      (rexel--watched-write
-       process nil
-       ;; Status 1001, going away, under a zero mask key.  websocket.el
-       ;; sends a close frame unmasked, which the server takes for a drop.
-       (lambda ()
-         (process-send-string
-          process (unibyte-string #x88 #x82 0 0 0 0 3 233)))
-       0)
-      process)))
+         (key (and ws (rexel--ws-conn ws)))
+         (process (and ws (rexel--ws-process ws))))
+    (when ws
+      (setf (rexel--ws-on-close ws) #'ignore
+            (rexel--ws-on-message ws) #'ignore))
+    (cond
+     ((or (null ws) (memq (rexel--ws-ready-state ws) '(closed closing)))
+      nil)
+     ((eq (rexel--ws-ready-state ws) 'open)
+      (if (rexel--write-earliest key)
+          (rexel--ws-close ws nil nil)
+        (rexel--ws-close ws 1001 ""))
+      process)
+     ((eq (rexel--ws-ready-state ws) 'connecting)
+      (rexel--ws-close ws nil nil)
+      process))))
 
 (defun rexel--leave-servers ()
   "Send every control connection a close frame, for `kill-emacs-hook'.
@@ -1100,14 +1242,17 @@ The ssh forwards stop once the server has closed their connections, or after
   (ignore-errors (rexel--forwards-leave))
   (ignore-errors (rexel--destroy-held-sessions))
   (let ((end (+ (float-time) rexel--exit-timeout))
-        forwarded)
+        processes)
     (dolist (conn rexel--conns)
-      (when-let* ((process (ignore-errors (rexel--send-close conn)))
-                  ((process-get process :ssh)))
-        (push process forwarded)))
-    ;; ssh passes the close frames on only while it runs.
-    (while (and (seq-some #'process-live-p forwarded) (< (float-time) end))
-      (accept-process-output nil 0.05)))
+      (when-let* ((ws (rexel--conn-ws conn))
+                  (process (ignore-errors (rexel--send-close conn))))
+        (push process processes)))
+    ;; Compatibility processes pass the close frames on only while live.
+    (if processes
+        (while (and (seq-some #'process-live-p processes) (< (float-time) end))
+          (accept-process-output nil 0.05))
+      (when rexel--conns
+        (accept-process-output nil 0.05))))
   (ignore-errors (rexel--ssh-close-all)))
 
 (add-hook 'kill-emacs-hook #'rexel--leave-servers)
@@ -1297,7 +1442,11 @@ handler does not, as it cannot return before the handler."
      ((and (eq write blocking) (>= (float-time) (rexel--write-deadline write)))
       (if (rexel--write-on-stall write)
           (funcall (rexel--write-on-stall write))
-        (delete-process (rexel--write-process write))))
+        (let ((sink (rexel--write-process write)))
+          (if (processp sink)
+              (delete-process sink)
+            (when (and (integerp sink) (fboundp 'ghostel-connection-close))
+              (ignore-errors (ghostel-connection-close sink nil nil)))))))
      ((and blocking
            (not (eq (rexel--write-process write)
                     (rexel--write-process blocking)))
@@ -1323,15 +1472,18 @@ See `rexel--view-block-names'.")
 
 (cl-defstruct (rexel--stream (:constructor rexel--make-stream) (:copier nil))
   "One data connection streaming a block's terminal.
-WS is its WebSocket and MARKER the prefix of its control messages,
-including the channel nonce.  SNAPSHOT holds the complete snapshot chunks
+MARKER is the prefix of its control messages, including the channel
+nonce.  SNAPSHOT holds the complete snapshot chunks
 received so far and TAIL the chunks of the incomplete record after them,
 both newest first; TAIL is walked again once it holds NEED bytes.
-PENDING holds live bytes that may begin a control message.
 TOKEN is the reconnect token of the latest WELCOME, RECEIVED the number
 of stream bytes received over all connections, and RESUME the state to
-return to when a RESUME is welcomed."
-  ws marker snapshot tail (need 10) (pending "") token (received 0) resume)
+return to when a RESUME is welcomed.  NATIVE is a Ghostel terminal token,
+NATIVE-PROCESS is an optional Emacs compatibility process, NATIVE-TOKEN
+distinguishes one native open across reconnects, and NATIVE-WELCOME-TIMER
+watches the initial WELCOME."
+  native native-process native-token native-welcome-timer marker snapshot tail (need 10)
+  token (received 0) resume)
 
 (defvar-local rexel--stream nil
   "This block's current `rexel--stream', or nil.")
@@ -2195,15 +2347,10 @@ A frame whose focus Emacs cannot tell reports no focus change."
 (defun rexel--pty-out (data)
   "Type DATA, bytes from ghostel's key encoder, into this block.
 The server runs block methods concurrently, so writes are sent one
-at a time and bytes typed meanwhile are coalesced into the next.
-Typing while a write is unanswered probes the block's connections."
+at a time and bytes typed meanwhile are coalesced into the next."
   (if (null rexel--conn)
       (message "rexel: not connected; use M-x rexel-attach")
     (setq rexel--out-pending (concat rexel--out-pending data))
-    (when (eq rexel--out-inflight rexel--conn)
-      (rexel--probe (rexel--conn-ws rexel--conn))
-      (when-let* ((ws (and rexel--stream (rexel--stream-ws rexel--stream))))
-        (rexel--probe ws)))
     (rexel--flush-out (current-buffer))))
 
 (defun rexel--flush-out (buf)
@@ -2326,8 +2473,9 @@ Return nil while the wrapper itself is in the foreground; before it execs
        (data_ref_id . "terminal") (subprotocol . "rex.data.terminal.v1"))
      (lambda (result err)
        (cond
-        (err (rexel--data-failed buf (format "data.connect: %s"
-                                             (rexel--error-string err))))
+        (err
+         (rexel--data-failed buf (format "data.connect: %s"
+                                         (rexel--error-string err))))
         ((buffer-live-p buf)
          (with-current-buffer buf
            (setq rexel--data-state 'welcome
@@ -2343,12 +2491,16 @@ Return nil while the wrapper itself is in the foreground; before it execs
 (defun rexel--open-data-ws (protocol hello on-message on-close &optional conn)
   "Open a data connection speaking PROTOCOL and send HELLO.
 It goes to the server of CONN, by default that of this block.
-ON-MESSAGE and ON-CLOSE are `websocket-open' callbacks.  Return the
-WebSocket."
+ON-MESSAGE receives (WS RAW-PAYLOAD) and ON-CLOSE receives the WS.
+Return the WebSocket."
   (rexel--ws-open (rexel--conn-endpoint (or conn rexel--conn)) "/api/data" protocol
                   (lambda (ws)
-                    (websocket-send ws (make-websocket-frame
-                                        :opcode 'binary :payload hello :completep t)))
+                  (cl-labels
+                      ((send-hello ()
+                         (when (rexel--ws-openp ws)
+                           (unless (rexel--ws-send-binary ws hello)
+                             (run-at-time 0.01 nil #'send-hello)))))
+                    (send-hello)))
                   on-message on-close))
 
 (defun rexel--handshake (bytes)
@@ -2357,16 +2509,217 @@ Return `welcome' for a WELCOME, a REJECT's reason code, or nil."
   (cond ((and (>= (length bytes) 32) (= (aref bytes 0) #x81)) 'welcome)
         ((and (>= (length bytes) 2) (= (aref bytes 0) #x82)) (aref bytes 1))))
 
+(defun rexel--native-cancel-welcome-timer (stream)
+  "Cancel STREAM's fed-socket welcome timeout."
+  (when-let* ((timer (rexel--stream-native-welcome-timer stream)))
+    (cancel-timer timer)
+    (setf (rexel--stream-native-welcome-timer stream) nil)))
+
+(defun rexel--native-pre-welcome-failed (buf stream reason)
+  "Handle a native STREAM failure before its WELCOME.
+Resume failures restart the block afresh.  A fresh stream gets one ticket
+retry; the existing `rexel--hello-refused' guard stops a repeated failure."
+  (when (and stream (buffer-live-p buf)
+             (eq stream (buffer-local-value 'rexel--stream buf)))
+    (with-current-buffer buf
+      (cond
+       ((rexel--stream-resume stream)
+        (rexel--restart-stream buf reason))
+       (rexel--hello-refused
+        (rexel--data-failed buf reason))
+       (t
+        (setq rexel--hello-refused t)
+        (rexel--restart-stream buf reason))))))
+
+(defun rexel--native-open-failed (buf stream reason)
+  "Report a native-open failure of STREAM in BUF.
+If this was a RESUME, request a fresh snapshot instead.  A fresh-stream
+failure before WELCOME gets one new ticket."
+  (rexel--native-pre-welcome-failed
+   buf stream (format "native stream unavailable: %s" reason)))
+
+(defun rexel--native-on-message (bytes)
+  "Handle native pre-live BYTES in the current terminal buffer.
+Return MARKER or (MARKER . TAIL) for the native terminal parser."
+  (pcase rexel--data-state
+    ('welcome (rexel--native-on-welcome bytes))
+    ('snapshot (rexel--on-snapshot-bytes bytes))
+    ('live (rexel--stream-marker rexel--stream))))
+
+(defun rexel--native-on-welcome (bytes)
+  "Handle one native WELCOME payload and return the live marker result."
+  (pcase (rexel--handshake bytes)
+    ('welcome
+     (let ((s rexel--stream))
+       (setq rexel--hello-refused nil)
+       (setf (rexel--stream-token s) (substring bytes 1 17))
+       (rexel--native-cancel-welcome-timer s)
+       (if-let* ((state (rexel--stream-resume s)))
+           (progn
+             (setq rexel--data-state state)
+             (if (eq state 'live)
+                 (progn
+                   (rexel--fetch-status 'prune)
+                   (rexel--sync-theme)
+                   (rexel--sync-size)
+                   (cons (rexel--stream-marker s) (substring bytes 32)))
+               (rexel--on-snapshot-bytes (substring bytes 32))))
+         (setf (rexel--stream-marker s)
+               (format "\e_rex1;%d;"
+                       (bindat-unpack (bindat-type uintr 64) bytes 24)))
+         (setq rexel--data-state 'snapshot)
+         (rexel--on-snapshot-bytes (substring bytes 32)))))
+    ((and (pred integerp) reason)
+     (let ((message (format "data connection rejected, reason %d" reason)))
+       (cond
+        ((rexel--stream-resume rexel--stream)
+         (rexel--restart-stream (current-buffer) (format "resume refused, reason %d" reason)))
+        (rexel--hello-refused (rexel--data-failed (current-buffer) message))
+        (t
+         (setq rexel--hello-refused t)
+         (rexel--restart-stream (current-buffer) message))))
+     nil)
+    (_
+     (rexel--data-failed (current-buffer) "malformed data handshake")
+     nil)))
+
+(defun rexel--native-on-close (applied reason)
+  "Handle native close of the current buffer's terminal stream.
+APPLIED is the verified native byte offset, or nil when none can be
+verified.  REASON is nil for normal EOF and a string for other closure."
+  (let ((stream rexel--stream)
+        (buf (current-buffer)))
+    (rexel--native-cancel-welcome-timer stream)
+    (setf (rexel--stream-native stream) nil
+          (rexel--stream-native-process stream) nil
+          (rexel--stream-native-token stream) nil)
+    (when (natnump applied)
+      (cl-incf (rexel--stream-received stream) applied))
+    (cond
+     ((memq rexel--data-state '(snapshot live))
+      (if (natnump applied)
+          (rexel--resume-stream)
+        (rexel--restart-stream buf (or reason "native stream offset unavailable"))))
+     ((rexel--stream-resume stream)
+      (rexel--restart-stream buf (or reason "stream closed during resume")))
+     (t (rexel--native-pre-welcome-failed
+         buf stream (or reason "stream closed before welcome"))))))
+
+(defun rexel--stream-callback (buffer stream token function &optional ack)
+  "Return FUNCTION bound to STREAM under TOKEN in BUFFER.
+ACK is `message' or `control' for a caller-acknowledged terminal
+callback.  Message callbacks pass a marker and tail after bootstrap
+output, or nil for ordinary output; control callbacks always pass nil.
+No callback is acknowledged after its stream or token stops being live."
+  (lambda (term &rest args)
+    (let (result live)
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (when (and (eq stream rexel--stream)
+                     (eq token (rexel--stream-native-token stream))
+                     (not (eq rexel--data-state 'closed)))
+            (setq live t
+                  result (apply function args)))))
+      (when (and live ack (buffer-live-p buffer))
+        (with-current-buffer buffer
+          (when (and (eq stream rexel--stream)
+                     (eq token (rexel--stream-native-token stream))
+                     (not (eq rexel--data-state 'closed)))
+            (pcase ack
+              ('control
+               (ghostel-terminal-ack term nil))
+              ('message
+               (cond
+                ((and (consp result) (stringp (car result)))
+                 (ghostel-terminal-ack term (car result) (cdr result)))
+                ((stringp result)
+                 (ghostel-terminal-ack term result))
+                (t
+                 (ghostel-terminal-ack term nil))))
+              (_ nil))))))))
+
 (defun rexel--open-stream (hello)
-  "Connect this buffer's stream to the data endpoint and send HELLO."
-  (let ((buf (current-buffer))
-        (stream rexel--stream))
-    (setf (rexel--stream-ws stream)
-          (rexel--open-data-ws
-           "rex.data.terminal.v1" hello
-           (lambda (_ws frame)
-             (rexel--on-data buf stream (websocket-frame-payload frame)))
-           (lambda (_ws) (rexel--on-data-close buf stream))))))
+  "Connect this buffer's generic Ghostel terminal stream and send HELLO."
+  (rexel--ensure-native-module t)
+  (let* ((buf (current-buffer))
+         (stream rexel--stream)
+         (endpoint (rexel--conn-endpoint rexel--conn)))
+    (if (and (rexel--ssh-endpoint-p endpoint)
+             (not (rexel--ssh-local-socket endpoint)))
+        (rexel--ssh-open
+         endpoint
+         (lambda (failure)
+           (when (and (buffer-live-p buf)
+                      (eq stream (buffer-local-value 'rexel--stream buf)))
+             (with-current-buffer buf
+               (if (and failure
+                        (or (not rexel--conn)
+                            (equal endpoint (rexel--conn-endpoint rexel--conn))))
+                   (rexel--native-open-failed buf stream failure)
+                 (rexel--open-stream hello))))))
+      (let* ((token (cons nil nil))
+             (ghostel-endpoint (rexel--ghostel-endpoint endpoint))
+             (process (and (eq (car ghostel-endpoint) :emacs-stream)
+                           (cadr ghostel-endpoint)))
+             (args (append
+                    (list :endpoint ghostel-endpoint
+                          :path (rexel--ws-path
+                                 (rexel--ws-url endpoint "/api/data"))
+                          :protocol "rex.data.terminal.v1"
+                          :hello hello)
+                    (when (and (eq (car ghostel-endpoint) :emacs-stream)
+                               (rexel--network-endpoint-p endpoint))
+                      (list :host (rexel--ws-network-host endpoint)))
+                    (list
+                     :on-message
+                     (rexel--stream-callback
+                      buf stream token #'rexel--native-on-message 'message)
+                     :on-control
+                     (rexel--stream-callback
+                      buf stream token #'rexel--handle-message 'control)
+                     :on-close
+                     (rexel--stream-callback
+                      buf stream token #'rexel--native-on-close nil)))))
+        (setf (rexel--stream-native-token stream) token)
+        (condition-case err
+            (let ((handle (apply #'ghostel-open-terminal args)))
+              (cond
+               ((not (and (eq stream rexel--stream)
+                          (eq token (rexel--stream-native-token stream))))
+                (when handle (ghostel-terminal-close handle)))
+               ((not (integerp handle))
+                (error "Native terminal stream did not open"))
+               (t
+                (setf (rexel--stream-native stream) handle)
+                (setf (rexel--stream-native-process stream) process)
+                (when process
+                  (setf (rexel--stream-native-welcome-timer stream)
+                        (run-at-time rexel--connect-timeout nil
+                                     #'rexel--native-welcome-timeout buf stream process))))))
+          (error
+           (rexel--native-cancel-welcome-timer stream)
+           (setf (rexel--stream-native stream) nil
+                 (rexel--stream-native-process stream) nil
+                 (rexel--stream-native-token stream) nil)
+           (rexel--ssh-stale process)
+           (when (and process (process-live-p process))
+             (ignore-errors (delete-process process)))
+           (rexel--native-open-failed buf stream (error-message-string err))))))))
+
+(defun rexel--native-welcome-timeout (buf stream process)
+  "Close the pending native STREAM in BUF if PROCESS has not welcomed it."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (when (and (eq stream rexel--stream) (eq rexel--data-state 'welcome))
+        (if (processp process)
+            (when (process-live-p process)
+              (accept-process-output process 0.05 nil 1))
+          (accept-process-output nil 0.05))
+        (when (and (eq stream rexel--stream) (eq rexel--data-state 'welcome))
+          (when (processp process)
+            (rexel--ssh-stale process))
+          (rexel--native-pre-welcome-failed
+           buf stream "native stream welcome timed out"))))))
 
 (defun rexel--resume-stream ()
   "Reopen this buffer's dropped data connection and continue its stream.
@@ -2376,41 +2729,24 @@ The server continues from the first byte not yet received."
   (rexel--send-resume))
 
 (defun rexel--send-resume ()
-  "Send this buffer's stream a RESUME on a new data connection.
-Through ssh that waits until ssh forwards the server again."
-  (let ((s rexel--stream)
-        (buf (current-buffer))
-        (endpoint (rexel--conn-endpoint rexel--conn)))
-    (if (and (rexel--ssh-endpoint-p endpoint)
-             (not (rexel--ssh-local-socket endpoint)))
-        ;; Until the server notices the drop, it refuses a new stream of the
-        ;; block.
-        (rexel--ssh-open
-         endpoint
-         (lambda (failure)
-           (when (and (buffer-live-p buf)
-                      (eq s (buffer-local-value 'rexel--stream buf)))
-             (with-current-buffer buf
-               ;; The connection may be back through another endpoint.
-               (if (or (not failure)
-                       (and rexel--conn
-                            (not (equal endpoint (rexel--conn-endpoint rexel--conn)))))
-                   (rexel--send-resume)
-                 (rexel--on-data-close buf s))))))
-      (condition-case nil
-          (rexel--open-stream
-           (concat "\x02" (rexel--stream-token s)
-                   (bindat-pack (bindat-type uintr 64) (rexel--stream-received s))))
-        (error (rexel--on-data-close buf s))))))
+  "Send this buffer's RESUME using the token and committed offset."
+  (condition-case err
+      (rexel--open-stream
+       (concat "\x02" (rexel--stream-token rexel--stream)
+               (bindat-pack (bindat-type uintr 64) (rexel--stream-received rexel--stream))))
+    (error (rexel--native-open-failed (current-buffer) rexel--stream
+                                     (error-message-string err)))))
 
 (defun rexel--close-stream ()
-  "Mark this buffer's stream closed and close its WebSocket.
-The stream is forgotten before the close, so that
-`rexel--on-data-close' ignores it."
+  "Forget and close this buffer's native terminal stream."
   (setq rexel--data-state 'closed)
   (when-let* ((stream rexel--stream))
     (setq rexel--stream nil)
-    (ignore-errors (websocket-close (rexel--stream-ws stream)))))
+    (rexel--native-cancel-welcome-timer stream)
+    (setf (rexel--stream-native-token stream) nil)
+    (when-let* ((native (rexel--stream-native stream)))
+      (setf (rexel--stream-native stream) nil)
+      (ignore-errors (ghostel-terminal-close native)))))
 
 (defun rexel--data-failed (buf reason)
   "Close BUF's stream and report REASON."
@@ -2437,66 +2773,6 @@ view refresh streams the block into BUF again."
                (eq (gethash rexel--block-id (rexel--conn-blocks rexel--conn)) buf))
       (remhash rexel--block-id (rexel--conn-blocks rexel--conn))
       (rexel--schedule-view-refresh rexel--conn rexel--session-id))))
-
-(defun rexel--on-data-close (buf stream)
-  "Note that BUF's data connection STREAM closed.
-The stream is resumed if the connection dropped after its WELCOME,
-and restarted if it dropped before."
-  (when (and (buffer-live-p buf)
-             (eq stream (buffer-local-value 'rexel--stream buf)))
-    (with-current-buffer buf
-      (if (memq rexel--data-state '(snapshot live))
-          (rexel--resume-stream)
-        (rexel--restart-stream buf "stream closed")))))
-
-(defun rexel--on-data (buf stream bytes)
-  "Handle BYTES, one binary message of BUF's data connection STREAM."
-  (when (buffer-live-p buf)
-    (with-current-buffer buf
-      (pcase (and (eq stream rexel--stream) rexel--data-state)
-        ('welcome (rexel--on-welcome bytes))
-        ((and (or 'snapshot 'live) state)
-         (cl-incf (rexel--stream-received stream) (length bytes))
-         (if (eq state 'snapshot)
-             (rexel--on-snapshot-bytes bytes)
-           (rexel--on-live-bytes bytes)))))))
-
-(defun rexel--on-welcome (bytes)
-  "Read the data handshake answer BYTES.
-A refused RESUME streams the block afresh.  A refused HELLO uses up its
-ticket, and is tried once more with a new one."
-  (pcase (rexel--handshake bytes)
-    ('welcome
-     (let ((s rexel--stream))
-       (setq rexel--hello-refused nil)
-       (setf (rexel--stream-token s) (substring bytes 1 17))
-       (if-let* ((state (rexel--stream-resume s)))
-           (progn
-             (setq rexel--data-state state)
-             ;; What was asked for during the RESUME was not sent.
-             (when (eq state 'live)
-               (rexel--fetch-status 'prune)
-               (rexel--sync-theme)
-               (rexel--sync-size)))
-         (setf (rexel--stream-marker s)
-               (format "\e_rex1;%d;"
-                       (bindat-unpack (bindat-type uintr 64) bytes 24)))
-         (setq rexel--data-state 'snapshot))
-       (when (> (length bytes) 32)
-         (rexel--on-data (current-buffer) s (substring bytes 32)))))
-    ((and (pred integerp) reason)
-     (cond
-      ((rexel--stream-resume rexel--stream)
-       (rexel--restart-stream (current-buffer)
-                              (format "resume refused, reason %d" reason)))
-      (rexel--hello-refused
-       (rexel--data-failed (current-buffer)
-                           (format "data connection rejected, reason %d" reason)))
-      (t
-       (setq rexel--hello-refused t)
-       (rexel--restart-stream (current-buffer)
-                              (format "data connection rejected, reason %d" reason)))))
-    (_ (rexel--data-failed (current-buffer) "malformed data handshake"))))
 
 (defconst rexel--max-record-bytes (ash 1 28)
   "Snapshot records claiming more bytes than this end the stream.")
@@ -2528,8 +2804,10 @@ Signal an error on a record longer than `rexel--max-record-bytes'."
           (setq pos next))))))
 
 (defun rexel--on-snapshot-bytes (bytes)
-  "Collect snapshot BYTES and restore the terminal once it is complete."
+  "Collect snapshot BYTES and restore the terminal once complete.
+Return (MARKER . REST), where REST is every byte after FINISH."
   (let ((s rexel--stream))
+    (cl-incf (rexel--stream-received s) (length bytes))
     (push bytes (rexel--stream-tail s))
     (when (>= (apply #'+ (mapcar #'length (rexel--stream-tail s)))
               (rexel--stream-need s))
@@ -2542,89 +2820,32 @@ Signal an error on a record longer than `rexel--max-record-bytes'."
                        (error (error-message-string err))))))
         (if (stringp walk)
             (rexel--end-stream (current-buffer) walk)
-          (pcase-let ((`(,finished ,end ,need) walk))
+          (let ((finished (nth 0 walk))
+                (end (nth 1 walk))
+                (need (nth 2 walk)))
             (when (> end 0)
               (push (substring data 0 end) (rexel--stream-snapshot s)))
             (setf (rexel--stream-tail s) (list (substring data end))
                   (rexel--stream-need s) need)
             (when finished
-              (rexel--restore-snapshot))))))))
-
-(defun rexel--restore-snapshot ()
-  "Restore the collected snapshot and go live with the bytes after it."
-  (let* ((s rexel--stream)
-         (snapshot (apply #'concat (nreverse (rexel--stream-snapshot s))))
-         (rest (car (rexel--stream-tail s))))
-    (setf (rexel--stream-snapshot s) nil
-          (rexel--stream-tail s) nil)
-    (condition-case err
-        (ghostel-restore-snapshot snapshot)
-      (error (rexel--end-stream (current-buffer)
-                                (format "bad snapshot: %s"
-                                        (error-message-string err))))
-      (:success
-       (setq rexel--data-state 'live)
-       (when (> (length rest) 0)
-         (rexel--on-live-bytes rest))
-       (rexel--sync-theme)
-       (rexel--sync-size)
-       (rexel--fetch-status)))))
-
-(defconst rexel--max-message-bytes 65536
-  "Longest stream control message held back waiting for its end.")
-
-(defun rexel--marker-prefix-length (data marker)
-  "Return how many trailing bytes of DATA are a proper prefix of MARKER."
-  (let ((k (min (1- (length marker)) (length data))))
-    (while (and (> k 0) (not (string-suffix-p (substring marker 0 k) data)))
-      (setq k (1- k)))
-    k))
-
-(defun rexel--split-stream (data marker)
-  "Split DATA into terminal output and control messages.
-MARKER introduces a control message, which ends at ST.  Return
-\(ITEMS . PENDING): ITEMS are output strings and (message . JSON)
-conses in order; PENDING is the tail that may begin a message and
-must be prepended to the next chunk.  A message still unterminated
-after `rexel--max-message-bytes' passes through as output."
-  (let ((start 0)
-        (len (length data))
-        (pending "")
-        items)
-    (while (< start len)
-      (let ((pos (string-search marker data start)))
-        (if (null pos)
-            (let ((keep (rexel--marker-prefix-length (substring data start) marker)))
-              (when (< start (- len keep))
-                (push (substring data start (- len keep)) items))
-              (setq pending (substring data (- len keep))
-                    start len))
-          (when (< start pos)
-            (push (substring data start pos) items))
-          (let ((end (string-search "\e\\" data (+ pos (length marker)))))
-            (if (null end)
-                (progn
-                  (if (> (- len pos) rexel--max-message-bytes)
-                      (push (substring data pos) items)
-                    (setq pending (substring data pos)))
-                  (setq start len))
-              (push (cons 'message (substring data (+ pos (length marker)) end))
-                    items)
-              (setq start (+ end 2)))))))
-    (cons (nreverse items) pending)))
-
-(defun rexel--on-live-bytes (bytes)
-  "Feed stream BYTES to the terminal, applying embedded control messages."
-  (pcase-let* ((s rexel--stream)
-               (`(,items . ,pending)
-                (rexel--split-stream (concat (rexel--stream-pending s) bytes)
-                                     (rexel--stream-marker s))))
-    (setf (rexel--stream-pending s) pending)
-    (dolist (item items)
-      (if (consp item)
-          (rexel--handle-message (cdr item))
-        ;; The server answers the program's terminal queries.
-        (ghostel-write-output item t)))))
+              (let* ((snapshot (apply #'concat
+                                      (nreverse (rexel--stream-snapshot s))))
+                     (rest (car (rexel--stream-tail s))))
+                (cl-decf (rexel--stream-received s) (length rest))
+                (setf (rexel--stream-snapshot s) nil
+                      (rexel--stream-tail s) nil)
+                (condition-case err
+                    (ghostel-restore-snapshot snapshot)
+                  (error
+                   (rexel--end-stream
+                    (current-buffer)
+                    (format "bad snapshot: %s" (error-message-string err))))
+                  (:success
+                   (setq rexel--data-state 'live)
+                   (rexel--sync-theme)
+                   (rexel--sync-size)
+                   (rexel--fetch-status)
+                   (cons (rexel--stream-marker s) rest)))))))))))
 
 (defun rexel--handle-message (json)
   "Apply the stream control message JSON."
@@ -3401,13 +3622,20 @@ Wait up to `rexel--exit-timeout' seconds for each of the server's answers."
   (rexel--destroy-held-sessions (list conn))
   (dolist (sid (mapcar #'car (rexel--conn-sessions conn)))
     (rexel--forget-session conn sid))
-  (when-let* ((process (ignore-errors (rexel--send-close conn))))
-    (let ((end (+ (float-time) rexel--exit-timeout)))
-      (while (and (process-live-p process) (< (float-time) end))
-        (accept-process-output process 0.05))))
-  (when-let* ((ws (rexel--conn-ws conn)))
-    (setf (websocket-on-close ws) #'ignore)
-    (delete-process (websocket-conn ws)))
+  (let* ((ws (rexel--conn-ws conn))
+         (process (ignore-errors (rexel--send-close conn)))
+         (end (+ (float-time) rexel--exit-timeout)))
+    ;; send-close suppresses callbacks and closes open connections with 1001,
+    ;; aborting connecting or actively-written connections instead.  If a
+    ;; close frame remains to drain, poll both the compatibility socket and
+    ;; Ghostel's wake pipes before forgetting the connection.
+    (when (and ws (not (memq (rexel--ws-ready-state ws) '(closed closing))))
+      (rexel--ws-ignore-close ws)
+      (rexel--ws-close ws nil nil))
+    (while (and process (process-live-p process) (< (float-time) end))
+      (when (and process (process-live-p process))
+        (accept-process-output process 0.05))
+      (accept-process-output nil 0.05)))
   (when (rexel--conn-timer conn)
     (cancel-timer (rexel--conn-timer conn)))
   (setf (rexel--conn-forwarding conn) nil

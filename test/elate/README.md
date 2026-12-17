@@ -24,13 +24,19 @@ and a running Rex server on this machine.  A single run without it works too:
 uvx elate run --keep-going --variant unix test/elate/matrix/typing.json
 ```
 
+ELATE requires the matching Ghostel checkout to have its native module built.
+From that checkout run `zig build --prefix . -Doptimize=ReleaseFast -Dcpu=baseline`
+before starting a scenario; it does not build or replace the module itself.
+
 Environment, all optional:
 
 | Variable | Meaning | Default |
 |---|---|---|
 | `REXEL_ELATE_SOCK` | socket of the Rex server | this user's server |
 | `REXEL_ELATE_GHOSTEL` | ghostel checkout, with its built module | `~/.emacs.d/lib/ghostel`, `~/.cache/ghostel` |
-| `REXEL_ELATE_WEBSOCKET` | websocket.el checkout | `~/.emacs.d/lib/websocket`, `~/.cache/emacs-websocket` |
+| `REXEL_ELATE_GHOSTEL_NATIVE_DIR` | Ghostel native module directory | `<ghostel checkout>/bin` |
+| `REXEL_ELATE_GHOSTEL_REPO` | matching Ghostel repository for a clean checkout | `https://github.com/kiennq/ghostel.git` |
+| `REXEL_ELATE_GHOSTEL_REF` | matching Ghostel branch or tag ref | `main` |
 | `REXEL_ELATE_COMPAT` | compat checkout, if ghostel needs it | `~/.emacs.d/lib/compat` |
 | `REXEL_ELATE_CONSULT` | consult checkout, for `consult.json` | `~/.emacs.d/lib/consult`, `~/.cache/consult` |
 | `REXEL_ELATE_TAILNET` | the server's https address on the tailnet; enables the `tls` variants | unset, `tls` is skipped |
@@ -46,9 +52,13 @@ the temporary directory and removed again.
 
 ## Files
 
-- `lib/rexel-setup.el` is loaded at startup.  It puts rexel from this checkout,
-  ghostel and websocket.el on the load-path and defines the `rexel-elate-` helpers the
-  steps call.
+- `lib/rexel-setup.el` is loaded at startup.  It puts rexel from this checkout
+  and ghostel on the load-path and defines the `rexel-elate-` helpers the
+  steps call.  In a clean run it downloads the matching Ghostel
+  `REXEL_ELATE_GHOSTEL_REPO`/`REXEL_ELATE_GHOSTEL_REF` pair.  An explicit
+  `REXEL_ELATE_GHOSTEL` is used as-is and must contain matching `lisp/ghostel.el`
+  and the built native module under `<checkout>/bin` (or
+  `REXEL_ELATE_GHOSTEL_NATIVE_DIR`); it is never replaced or cloned.
 - `matrix/*.json` are the scenarios.  A `group` is one behaviour and reports one
   verdict.
 - `run.sh` runs them.

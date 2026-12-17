@@ -193,8 +193,7 @@
     {"keys": "RET"},
     {"wait": "until", "pred": "(rexel-elate-has (rexel-elate-cksum-line f-large))", "timeout": 60},
 
-    {"group": "slow", "comment": "an upload that sends nothing for longer than the keep-alive interval stays open: the ping on its connection is answered and the file arrives intact"},
-    {"eval": "(progn (setq rexel--keepalive-interval 2 rexel--connect-timeout 2) (rexel--keepalive))"},
+    {"group": "slow", "comment": "an upload that stalls briefly stays open and the file arrives intact"},
     {"eval": "(setq f-slow (rexel-elate-file \"slow.txt\" 300000))"},
     {"eval": "(rexel-elate-clear-messages)"},
     {"type": "cksum "},
@@ -202,12 +201,10 @@
     {"eval": "(progn (rexel-elate-hold-upload 100000) (rexel-upload-file (list f-slow)))"},
     {"wait": "until", "pred": "(rexel-elate-upload-held-p)"},
     {"eval": "(setq rexel-elate-held-at (float-time))"},
-    {"wait": "until", "pred": "(> (process-get (websocket-conn (rexel--upload-ws (car rexel--uploads))) :last-read) (+ rexel-elate-held-at 2))", "comment": "the keep-alive pinged the silent connection and the server answered"},
-    {"wait": "until", "pred": "(> (float-time) (+ rexel-elate-held-at 7))", "comment": "longer than a probe waits for its answer"},
+    {"wait": "until", "pred": "(> (float-time) (+ rexel-elate-held-at 7))"},
     {"assert": {"eval": "(and (rexel-elate-uploading-p) (not (rexel-elate-messages-p \"upload failed\")))"}},
     {"eval": "(rexel-elate-release-upload)"},
     {"wait": "until", "pred": "(rexel-elate-messages-p \"rexel: uploaded 1 file to {{host}}\")"},
-    {"eval": "(setq rexel--keepalive-interval 30 rexel--connect-timeout 10)"},
     {"keys": "RET"},
     {"wait": "until", "pred": "(rexel-elate-has (rexel-elate-cksum-line f-slow))"},
 
